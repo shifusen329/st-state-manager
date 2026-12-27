@@ -1,0 +1,5 @@
+# Private chat logs used as design evidence and replay input. Never commit.
+reference/
+
+node_modules/
+reference/

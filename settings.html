@@ -1,0 +1,68 @@
+<div class="state-ledger-settings">
+    <div class="inline-drawer">
+        <div class="inline-drawer-toggle inline-drawer-header">
+            <b>State Ledger</b>
+            <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+        </div>
+        <div class="inline-drawer-content">
+            <label class="checkbox_label" for="state_ledger_enabled">
+                <input id="state_ledger_enabled" type="checkbox" />
+                <span>Track state and add it to the prompt</span>
+            </label>
+
+            <div class="state-ledger-row">
+                <input id="state_ledger_open" class="menu_button" type="button" value="Open ledger" />
+            </div>
+
+            <hr class="sysHR" />
+
+            <label for="state_ledger_source">Model that reads the chat</label>
+            <select id="state_ledger_source" class="text_pole">
+                <option value="main">The current chat model</option>
+                <option value="profile">A connection profile</option>
+            </select>
+            <div id="state_ledger_profile_block">
+                <label for="state_ledger_profile">Connection profile</label>
+                <select id="state_ledger_profile" class="text_pole"></select>
+                <small>A separate model avoids reprocessing the whole prompt on local backends that keep one cache.</small>
+            </div>
+
+            <label for="state_ledger_response_length">Longest answer when reading (tokens)</label>
+            <input id="state_ledger_response_length" class="text_pole" type="number" min="200" max="4000" step="50" />
+
+            <hr class="sysHR" />
+
+            <div class="state-ledger-grid">
+                <label for="state_ledger_near_depth">Current state: depth</label>
+                <input id="state_ledger_near_depth" class="text_pole" type="number" min="0" max="100" step="1" />
+                <label for="state_ledger_near_budget">Current state: token limit</label>
+                <input id="state_ledger_near_budget" class="text_pole" type="number" min="0" max="4000" step="50" />
+                <label for="state_ledger_far_depth">Story record: depth</label>
+                <input id="state_ledger_far_depth" class="text_pole" type="number" min="0" max="100" step="1" />
+                <label for="state_ledger_far_budget">Story record: token limit</label>
+                <input id="state_ledger_far_budget" class="text_pole" type="number" min="0" max="8000" step="50" />
+            </div>
+            <small>Depth counts messages from the end of the chat. A token limit of 0 means no limit. Positions are never cut.</small>
+
+            <hr class="sysHR" />
+
+            <div class="state-ledger-grid">
+                <label for="state_ledger_ttl">Forget a pose after this many messages</label>
+                <input id="state_ledger_ttl" class="text_pole" type="number" min="0" max="200" step="1" />
+                <label for="state_ledger_slow_every">Update the story record every N turns</label>
+                <input id="state_ledger_slow_every" class="text_pole" type="number" min="0" max="100" step="1" />
+                <label for="state_ledger_max_messages">Most messages read in one go</label>
+                <input id="state_ledger_max_messages" class="text_pole" type="number" min="2" max="40" step="1" />
+            </div>
+            <small>A pose is posture, position, contact and restraint. 0 keeps poses until they change. The story record is also updated on every scene change.</small>
+
+            <label for="state_ledger_style">Fixed line about narration (optional)</label>
+            <input id="state_ledger_style" class="text_pole" type="text" placeholder="Narrate in second person, present tense" />
+
+            <label class="checkbox_label" for="state_ledger_notify">
+                <input id="state_ledger_notify" type="checkbox" />
+                <span>Tell me when reading the chat fails</span>
+            </label>
+        </div>
+    </div>
+</div>

@@ -1,11 +1,16 @@
 {
-    "display_name": "Name Displayed in SillyTavern",
-    "loading_order": 9,
-    "requires": [],
-    "optional": [],
+    "display_name": "State Ledger",
+    "loading_order": 90,
     "js": "index.js",
     "css": "style.css",
-    "author": "yourNameHere",
-    "version": "1.0.0",
-    "homePage": "yourUrlHere"
+    "author": "shifusen329",
+    "version": "0.1.0",
+    "homePage": "https://github.com/shifusen329/st-state-manager",
+    "minimum_client_version": "1.20.0",
+    "generate_interceptor": "stateLedgerIntercept",
+    "hooks": {
+        "activate": "onActivate",
+        "disable": "onDisable",
+        "clean": "onClean"
+    }
 }

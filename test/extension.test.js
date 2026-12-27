@@ -1,0 +1,319 @@
+// Exercises index.js against a stand-in for SillyTavern's context.
+//
+// The stand-in has the members index.js uses, with the names and argument orders read
+// from SillyTavern 1.20.1 (public/scripts/st-context.js, script.js, extensions.js).
+// It is not SillyTavern: the settings drawer and the panel need a browser and are not
+// covered here.
+
+import { test, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+
+const KEY = 'state_ledger';
+
+/** What the stand-in model answers, by the index of the last message it was shown. */
+let script = {};
+let modelCalls = [];
+let modelFails = false;
+let prompts = {};
+let commands = {};
+let handlers = {};
+let confirmAnswer = 1;
+let saves = { chat: 0, metadata: 0, settings: 0 };
+let toasts = [];
+let context;
+
+function newContext(chat) {
+    return {
+        chat,
+        chatMetadata: {},
+        extensionSettings: {},
+        name1: 'Mara',
+        getCurrentChatId: () => 'cellar-chat',
+        eventSource: { on: (type, handler) => { handlers[type] = handler; } },
+        eventTypes: { CHAT_CHANGED: 'chat_id_changed' },
+        setExtensionPrompt: (key, value, position, depth, scan, role) => { prompts[key] = { value, position, depth, scan, role }; },
+        generateRaw: async ({ prompt, systemPrompt, jsonSchema, responseLength }) => {
+            if (modelFails) throw new Error('no connection');
+            const shown = [...prompt.split('NEWEST MESSAGES')[1].matchAll(/\[#(\d+) /g)].map(match => Number(match[1]));
+            const slow = systemPrompt.includes('long-term record');
+            modelCalls.push({ slow, shown, schema: jsonSchema?.name, responseLength });
+            return JSON.stringify(slow ? {} : (script[shown.at(-1)] ?? {}));
+        },
+        ConnectionManagerRequestService: {
+            sendRequest: async (profileId, messages) => {
+                modelCalls.push({ profileId, shown: [], roles: messages.map(message => message.role) });
+                return { content: '{}' };
+            },
+            handleDropdown: () => {},
+        },
+        saveSettingsDebounced: () => { saves.settings++; },
+        saveChat: async () => { saves.chat++; },
+        saveMetadata: async () => { saves.metadata++; },
+        callGenericPopup: async () => confirmAnswer,
+        POPUP_TYPE: { TEXT: 1, CONFIRM: 2 },
+        POPUP_RESULT: { AFFIRMATIVE: 1, NEGATIVE: 0 },
+        renderExtensionTemplateAsync: async () => '',
+        SlashCommandParser: { addCommandObject: command => { commands[command.name] = command; } },
+        SlashCommand: { fromProps: props => props },
+        SlashCommandArgument: { fromProps: props => props },
+        SlashCommandNamedArgument: { fromProps: props => props },
+        ARGUMENT_TYPE: { STRING: 'string' },
+        actions: { register: (id, definition) => { commands[`action:${id}`] = definition; } },
+    };
+}
+
+const user = (mes, date) => ({ name: 'Mara', is_user: true, is_system: false, mes, send_date: date, extra: {} });
+const story = (mes, date) => ({ name: 'Narrator', is_user: false, is_system: false, mes, send_date: date, extra: {} });
+
+/** The prompt sees shallow copies of the messages, with `extra` shared, and none of the hidden ones. */
+const promptView = (chat, { dropLast = false } = {}) => chat.filter(message => !message.is_system).slice(0, dropLast ? -1 : undefined).map(message => ({ ...message }));
+
+const SETUP = {
+    new_characters: [{ id: 'mara', name: 'Mara' }, { id: 'ren', name: 'Ren', role: 'guard' }],
+    scene: { place: 'Cellar' },
+    arrived: ['mara', 'ren'],
+    characters: [{ id: 'mara', posture: 'sitting', at: 'on a crate' }],
+    positions: [{ a: 'mara', relation: 'across from', b: 'ren', distance: 'a few steps' }],
+};
+
+globalThis.SillyTavern = { getContext: () => context };
+globalThis.toastr = { warning: (...args) => toasts.push(['warning', ...args]), error: (...args) => toasts.push(['error', ...args]), info: () => {} };
+// The settings drawer needs a browser. Reporting it as already present skips building it.
+globalThis.document = { getElementById: () => ({}) };
+
+const extension = await import('../index.js');
+
+beforeEach(async () => {
+    script = { 1: SETUP };
+    modelCalls = [];
+    modelFails = false;
+    prompts = {};
+    confirmAnswer = 1;
+    saves = { chat: 0, metadata: 0, settings: 0 };
+    toasts = [];
+    context = newContext([
+        story('Ren stands at the foot of the cellar stairs.', 't0'),
+        user('I sit down on a crate, across from him.', 't1'),
+    ]);
+    await extension.onActivate();
+});
+
+const intercept = (promptChat, type = 'normal') => globalThis.stateLedgerIntercept(promptChat, 4096, () => {}, type);
+
+test('activation registers the interceptor, the commands and the wand entry once', async () => {
+    assert.equal(typeof globalThis.stateLedgerIntercept, 'function');
+    assert.deepEqual(Object.keys(commands).sort(), ['action:state-ledger:open', 'ledger', 'ledger-rebuild', 'ledger-set', 'ledger-show']);
+    assert.equal(commands['action:state-ledger:open'].place, 'wand');
+    assert.equal(typeof handlers.chat_id_changed, 'function');
+    const before = commands.ledger;
+    await extension.onActivate();
+    assert.equal(commands.ledger, before, 'a second activation does nothing');
+});
+
+test('a normal turn reads the new messages and injects both blocks', async () => {
+    await intercept(promptView(context.chat));
+
+    assert.deepEqual(modelCalls.map(call => [call.slow, call.shown, call.schema]), [[false, [0, 1], 'state_update'], [true, [0, 1], 'record_update']]);
+    assert.equal(modelCalls[0].responseLength, 1200);
+
+    const near = prompts.state_ledger_near;
+    assert.equal(near.position, 1, 'in-chat position');
+    assert.equal(near.depth, 1);
+    assert.equal(near.role, 0, 'system role');
+    assert.match(near.value, /^\[Current state\. This overrides earlier messages\.\]/);
+    assert.match(near.value, /^Mara: Sitting, on a crate\.$/m);
+    assert.match(near.value, /^Position: Mara is across from Ren\. They are a few steps apart, not touching\.$/m);
+
+    const far = prompts.state_ledger_far;
+    assert.equal(far.depth, 4);
+    assert.match(far.value, /^Ren: Guard\.$/m);
+
+    assert.ok(context.chat[1].extra[KEY].sig, 'the operations are stored on the user message');
+    assert.equal(toasts.length, 0);
+});
+
+test('a swipe leaves out the reply being replaced and costs no model call', async () => {
+    await intercept(promptView(context.chat));
+    context.chat.push(story('Ren draws his sword.', 't2'));
+    modelCalls = [];
+    prompts = {};
+
+    await intercept(promptView(context.chat, { dropLast: true }), 'swipe');
+    assert.equal(modelCalls.length, 0);
+    assert.match(prompts.state_ledger_near.value, /Mara: Sitting, on a crate\./);
+    assert.equal(context.chat[2].extra[KEY], undefined, 'the reply that is being replaced was not read');
+});
+
+test('the next turn reads the reply and the new user message together', async () => {
+    await intercept(promptView(context.chat));
+    context.chat.push(story('Ren draws his sword.', 't2'), user('I stand and back to the wall.', 't3'));
+    script[3] = {
+        changed: 'Mara stood and backed to the wall.',
+        characters: [{ id: 'mara', posture: 'standing', at: 'against the wall' }],
+        items: [{ id: 'sword', name: 'sword', holder: 'ren', state: 'drawn' }],
+    };
+    modelCalls = [];
+
+    await intercept(promptView(context.chat));
+    assert.deepEqual(modelCalls.map(call => call.shown), [[2, 3]]);
+    const near = prompts.state_ledger_near.value;
+    assert.match(near, /^Just changed: Mara stood and backed to the wall\.$/m);
+    assert.match(near, /^Mara: Standing, against the wall\.$/m);
+    assert.match(near, /^Ren: Has: sword \(drawn\)\.$/m);
+    assert.match(near, /^Position: Mara and Ren: position not established\.$/m, 'she moved and it was not restated');
+});
+
+test('notices are skipped when matching the prompt to the chat', async () => {
+    context.chat.splice(1, 0, { name: 'SillyTavern System', is_system: true, mes: 'Chat branch created.', extra: {} });
+    script = { 2: SETUP };
+    await intercept(promptView(context.chat));
+    assert.deepEqual(modelCalls[0].shown, [0, 2]);
+    assert.ok(context.chat[2].extra[KEY].sig);
+});
+
+test('story messages hidden from the prompt are still read into the ledger', async () => {
+    // The first two messages were hidden to save context; the prompt no longer contains them.
+    context.chat[0].is_system = true;
+    context.chat[1].is_system = true;
+    context.chat.push(story('Ren draws his sword.', 't2'), user('I stay where I am.', 't3'));
+    script = { 3: SETUP };
+
+    await intercept(promptView(context.chat));
+    assert.deepEqual(modelCalls[0].shown, [0, 1, 2, 3], 'hidden messages are part of what is read');
+    assert.match(prompts.state_ledger_near.value, /Mara: Sitting, on a crate\./);
+});
+
+test('background generations and a switched-off extension call no model', async () => {
+    await intercept(promptView(context.chat), 'quiet');
+    assert.equal(modelCalls.length, 0);
+    assert.deepEqual(prompts, {}, 'a quiet generation leaves the prompts alone');
+
+    context.extensionSettings[KEY].enabled = false;
+    await intercept(promptView(context.chat));
+    assert.equal(modelCalls.length, 0);
+    assert.equal(prompts.state_ledger_near.value, '', 'switched off, the blocks are emptied');
+    assert.equal(prompts.state_ledger_far.value, '');
+});
+
+test('continuing a reply injects the stored state without reading', async () => {
+    await intercept(promptView(context.chat));
+    context.chat.push(story('Ren draws his', 't2'));
+    modelCalls = [];
+    await intercept(promptView(context.chat), 'continue');
+    assert.equal(modelCalls.length, 0);
+    assert.match(prompts.state_ledger_near.value, /Mara: Sitting/);
+});
+
+test('a model failure never stops the generation and is reported once', async () => {
+    modelFails = true;
+    await assert.doesNotReject(intercept(promptView(context.chat)));
+    assert.equal(context.chat[1].extra[KEY], undefined, 'nothing is stored, so the turn is read again next time');
+    assert.equal(prompts.state_ledger_near.value, '');
+    assert.equal(toasts.length, 1);
+    assert.equal(toasts[0][0], 'warning');
+
+    modelFails = false;
+    await intercept(promptView(context.chat), 'regenerate');
+    assert.match(prompts.state_ledger_near.value, /Mara: Sitting/);
+});
+
+test('a broken context cannot make the interceptor throw', async () => {
+    context.setExtensionPrompt = () => { throw new Error('boom'); };
+    await assert.doesNotReject(intercept(promptView(context.chat)));
+    await assert.doesNotReject(intercept([], 'normal'));
+});
+
+test('a connection profile is used when one is chosen', async () => {
+    context.extensionSettings[KEY] = { source: 'profile', profileId: 'abc' };
+    await intercept(promptView(context.chat));
+    assert.deepEqual(modelCalls[0], { profileId: 'abc', shown: [], roles: ['system', 'user'] });
+});
+
+test('settings gain new keys without losing saved ones', async () => {
+    context.extensionSettings[KEY] = { nearDepth: 3, ttl: 'soon' };
+    await intercept(promptView(context.chat));
+    const settings = context.extensionSettings[KEY];
+    assert.equal(settings.nearDepth, 3);
+    assert.equal(settings.ttl, 8, 'a value of the wrong type falls back to the default');
+    assert.equal(settings.enabled, true);
+    assert.equal(prompts.state_ledger_near.depth, 3);
+});
+
+test('/ledger-show returns what is stored', async () => {
+    await intercept(promptView(context.chat));
+    assert.match(await commands['ledger-show'].callback({}), /^\[Current state/);
+    assert.match(await commands['ledger-show'].callback({ part: 'far' }), /^\[Story record\]/);
+    assert.equal(JSON.parse(await commands['ledger-show'].callback({ part: 'json' })).cast.ren.role, 'guard');
+});
+
+test('/ledger-set corrects a value, pins what rarely changes and survives the next reading', async () => {
+    await intercept(promptView(context.chat));
+
+    await commands['ledger-set'].callback({ path: 'cast.ren.role' }, 'deserter');
+    assert.deepEqual(context.chatMetadata[KEY].pins, { 'cast.ren.role': 'deserter' });
+    assert.ok(saves.chat >= 1 && saves.metadata >= 1);
+
+    await commands['ledger-set'].callback({ path: 'moment.chars.ren.posture' }, 'kneeling');
+    assert.equal(Object.keys(context.chatMetadata[KEY].pins).length, 1, 'a pose is corrected but not pinned');
+
+    await commands['ledger-set'].callback({ path: 'cast.ren.look' }, 'broken nose; grey cloak');
+    assert.deepEqual(context.chatMetadata[KEY].pins['cast.ren.look'], ['broken nose', 'grey cloak']);
+
+    context.chat.push(story('Ren nods.', 't2'), user('I wait.', 't3'));
+    script[3] = { new_characters: [{ id: 'ren', name: 'Ren', role: 'captain of the guard' }], characters: [{ id: 'ren', posture: 'standing' }] };
+    await intercept(promptView(context.chat));
+
+    const ledger = JSON.parse(await commands['ledger-show'].callback({ part: 'json' }));
+    assert.equal(ledger.cast.ren.role, 'deserter', 'the pinned value held');
+    assert.equal(ledger.moment.chars.ren.posture, 'standing', 'the unpinned pose followed the story');
+});
+
+test('/ledger-set creates a record that does not exist and refuses nonsense', async () => {
+    await intercept(promptView(context.chat));
+    await commands['ledger-set'].callback({ path: 'cast.ivo.name' }, 'Ivo');
+    assert.equal(JSON.parse(await commands['ledger-show'].callback({ part: 'json' })).cast.ivo.name, 'Ivo');
+
+    await assert.rejects(commands['ledger-set'].callback({ path: 'weather.today' }, 'rain'), /unknown section/);
+    await assert.rejects(commands['ledger-set'].callback({ path: 'scene.day' }, 'soon'), /number/);
+    await assert.rejects(commands['ledger-set'].callback({}, 'x'), /Give a path/);
+});
+
+test('/ledger-rebuild reads every turn again, keeps corrections and asks first', async () => {
+    context.chat.push(story('Ren draws his sword.', 't2'), user('I stand up.', 't3'));
+    script[3] = { characters: [{ id: 'mara', posture: 'standing' }] };
+    await intercept(promptView(context.chat));
+    await commands['ledger-set'].callback({ path: 'cast.ren.role' }, 'deserter');
+    modelCalls = [];
+
+    confirmAnswer = 0;
+    await commands['ledger-rebuild'].callback();
+    assert.equal(modelCalls.length, 0, 'declined: nothing is read');
+
+    confirmAnswer = 1;
+    await commands['ledger-rebuild'].callback();
+    assert.deepEqual(modelCalls.filter(call => !call.slow).map(call => call.shown), [[0, 1], [2, 3]], 'one reading per turn');
+
+    const ledger = JSON.parse(await commands['ledger-show'].callback({ part: 'json' }));
+    assert.equal(ledger.moment.chars.mara.posture, 'standing');
+    assert.equal(ledger.cast.ren.role, 'deserter');
+    assert.equal(context.chat[3].extra[KEY].manual.length, 1, 'the correction is still on its message');
+});
+
+test('switching chats empties the injected blocks', async () => {
+    await intercept(promptView(context.chat));
+    assert.notEqual(prompts.state_ledger_near.value, '');
+    handlers.chat_id_changed();
+    assert.equal(prompts.state_ledger_near.value, '');
+    assert.equal(prompts.state_ledger_far.value, '');
+});
+
+test('"Clean extension data" removes the settings and what the open chat stored', async () => {
+    await intercept(promptView(context.chat));
+    await commands['ledger-set'].callback({ path: 'cast.ren.role' }, 'deserter');
+
+    await extension.onClean();
+    assert.equal(context.extensionSettings[KEY], undefined);
+    assert.equal(context.chatMetadata[KEY], undefined);
+    assert.ok(context.chat.every(message => !Object.hasOwn(message.extra, KEY)));
+    assert.equal(prompts.state_ledger_near.value, '');
+});

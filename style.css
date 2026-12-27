@@ -1,1 +1,144 @@
-/* All style elements for your extension go here */
+/* State Ledger. Every class and id starts with state-ledger / state_ledger. */
+
+.state-ledger-settings .state-ledger-row {
+    display: flex;
+    gap: 5px;
+    margin: 5px 0;
+}
+
+.state-ledger-settings .state-ledger-grid {
+    display: grid;
+    grid-template-columns: 1fr 6em;
+    gap: 4px 8px;
+    align-items: center;
+}
+
+.state-ledger-settings small {
+    display: block;
+    opacity: 0.7;
+    margin: 4px 0;
+}
+
+.state-ledger-panel {
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.state-ledger-panel h3,
+.state-ledger-panel h4 {
+    margin: 0;
+}
+
+.state-ledger-panel .state-ledger-status {
+    opacity: 0.8;
+}
+
+.state-ledger-panel .state-ledger-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+}
+
+.state-ledger-panel .state-ledger-actions .menu_button {
+    width: auto;
+    white-space: nowrap;
+}
+
+.state-ledger-panel pre.state-ledger-block {
+    white-space: pre-wrap;
+    word-break: break-word;
+    margin: 0;
+    padding: 8px;
+    border: 1px solid var(--SmartThemeBorderColor);
+    border-radius: 5px;
+    background: var(--black30a);
+    font-size: 0.9em;
+    max-height: 30vh;
+    overflow-y: auto;
+}
+
+.state-ledger-panel table.state-ledger-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.9em;
+}
+
+.state-ledger-panel .state-ledger-table th,
+.state-ledger-panel .state-ledger-table td {
+    padding: 2px 4px;
+    vertical-align: middle;
+    text-align: left;
+}
+
+.state-ledger-panel .state-ledger-table tr.state-ledger-section th {
+    padding-top: 10px;
+    border-bottom: 1px solid var(--SmartThemeBorderColor);
+    text-transform: capitalize;
+}
+
+.state-ledger-panel .state-ledger-table td.state-ledger-path {
+    width: 34%;
+    font-family: var(--monoFontFamily, monospace);
+    font-size: 0.85em;
+    word-break: break-all;
+    opacity: 0.85;
+}
+
+.state-ledger-panel .state-ledger-table td.state-ledger-tools {
+    width: 1%;
+    white-space: nowrap;
+}
+
+.state-ledger-panel .state-ledger-table input.text_pole,
+.state-ledger-panel .state-ledger-table select.text_pole {
+    margin: 0;
+    width: 100%;
+}
+
+.state-ledger-panel .state-ledger-from {
+    opacity: 0.6;
+    font-size: 0.8em;
+    white-space: nowrap;
+}
+
+.state-ledger-panel .state-ledger-icon {
+    cursor: pointer;
+    padding: 3px 5px;
+    opacity: 0.6;
+}
+
+.state-ledger-panel .state-ledger-icon:hover,
+.state-ledger-panel .state-ledger-icon.state-ledger-on {
+    opacity: 1;
+}
+
+.state-ledger-panel .state-ledger-add {
+    display: grid;
+    grid-template-columns: 34% 1fr auto;
+    gap: 5px;
+    align-items: center;
+}
+
+.state-ledger-panel .state-ledger-place {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr) auto;
+    gap: 5px;
+    align-items: center;
+}
+
+.state-ledger-panel .state-ledger-add .menu_button,
+.state-ledger-panel .state-ledger-place .menu_button {
+    width: auto;
+    margin: 0;
+}
+
+.state-ledger-panel details.state-ledger-problems summary {
+    cursor: pointer;
+}
+
+.state-ledger-panel details.state-ledger-problems li {
+    font-size: 0.85em;
+    word-break: break-word;
+}
