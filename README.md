@@ -167,3 +167,7 @@ runs the tests with Node's built-in runner. There are no dependencies.
 - Settings are stored with SillyTavern's extension settings.
 
 **Clean extension data** removes the settings and what is stored in the chat that is open. It cannot reach your other chats; open one and use **Clear this chat** in the panel to remove its ledger.
+
+## License
+
+[MIT](LICENSE)

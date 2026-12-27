@@ -2,6 +2,7 @@
     "name": "st-state-manager",
     "version": "0.1.0",
     "private": true,
+    "license": "MIT",
     "type": "module",
     "description": "State Ledger: a SillyTavern extension that tracks story state outside the model and injects it each turn.",
     "repository": {
