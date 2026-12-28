@@ -11,6 +11,7 @@
 
 import { readFile } from 'node:fs/promises';
 import { basename } from 'node:path';
+import { NO_THINKING_BODY } from '../src/extract.js';
 import { renderFar, renderNear } from '../src/render.js';
 import { KEY, catchUp, isStory, signature } from '../src/session.js';
 
@@ -32,6 +33,7 @@ const HELP = `Usage: node tools/replay.mjs <chat.jsonl> [options]
   --max-tokens <n>     Length limit of one model answer (default 1200)
   --temperature <n>    Sampling temperature (default 0)
   --no-schema          Do not send a JSON schema; rely on the prompt alone
+  --no-thinking        Send chat_template_kwargs that switch off thinking (enable_thinking: false, reasoning_effort: off)
   --dry                Print the first prompts and stop. Calls no model.
   --quiet              Print only the summary and fixture results
 `;
@@ -40,11 +42,11 @@ function parseArgs(argv) {
     const options = {
         endpoint: 'http://localhost:11434/v1', model: '', key: process.env.REPLAY_API_KEY ?? '', from: 0, to: Infinity, show: [],
         every: false, json: false, fixtures: '', slowEvery: 8, ttl: 8, nearBudget: 500, farBudget: 700, maxTokens: 1200,
-        temperature: 0, schema: true, dry: false, quiet: false, file: '',
+        temperature: 0, schema: true, thinking: true, dry: false, quiet: false, file: '',
     };
     const numbers = { '--from': 'from', '--to': 'to', '--slow-every': 'slowEvery', '--ttl': 'ttl', '--near-budget': 'nearBudget', '--far-budget': 'farBudget', '--max-tokens': 'maxTokens', '--temperature': 'temperature' };
     const strings = { '--endpoint': 'endpoint', '--model': 'model', '--key': 'key', '--fixtures': 'fixtures' };
-    const flags = { '--every': ['every', true], '--json': ['json', true], '--no-schema': ['schema', false], '--dry': ['dry', true], '--quiet': ['quiet', true] };
+    const flags = { '--every': ['every', true], '--json': ['json', true], '--no-schema': ['schema', false], '--no-thinking': ['thinking', false], '--dry': ['dry', true], '--quiet': ['quiet', true] };
 
     for (let i = 0; i < argv.length; i++) {
         const arg = argv[i];
@@ -102,6 +104,7 @@ function makeGenerate(options, stats) {
             stream: false,
         };
         if (options.schema) body.response_format = { type: 'json_schema', json_schema: { name, schema, strict: false } };
+        if (!options.thinking) Object.assign(body, structuredClone(NO_THINKING_BODY));
 
         const started = Date.now();
         const response = await fetch(`${options.endpoint.replace(/\/+$/, '')}/chat/completions`, {

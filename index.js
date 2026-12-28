@@ -6,6 +6,7 @@
 // no SillyTavern dependencies.
 
 import { applyBatch, isVolatilePath, locate } from './src/ledger.js';
+import { NO_THINKING_BODY } from './src/extract.js';
 import { renderFar, renderNear } from './src/render.js';
 import { KEY, addManual, catchUp, clearStored, currentLedger, isStory } from './src/session.js';
 import { createPanel } from './src/panel.js';
@@ -30,6 +31,7 @@ const defaultSettings = Object.freeze({
     enabled: true,
     source: 'main',
     profileId: '',
+    noThinking: false,
     responseLength: 1200,
     nearDepth: 1,
     nearBudget: 500,
@@ -101,6 +103,57 @@ function lastPromptIndex(chat, promptChat, type) {
 // Reading the chat
 // ---------------------------------------------------------------------------
 
+const isPlainObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+/**
+ * Adds body fields to what a profile already sends as its own additional parameters.
+ * SillyTavern takes these as YAML: one mapping, or a list of mappings merged in order.
+ * JSON is valid YAML, so the result is written as a JSON list with ours last.
+ */
+function includeBodyWith(existing, extra) {
+    let own = [];
+    if (typeof existing === 'string' && existing.trim()) {
+        try {
+            const parsed = SillyTavern.libs.yaml.parse(existing);
+            own = (Array.isArray(parsed) ? parsed : [parsed]).filter(isPlainObject);
+        } catch (error) {
+            console.warn(LOG, 'The profile\'s own additional parameters could not be read and are left out of ledger requests.', error);
+        }
+    }
+    return JSON.stringify([...own, extra]);
+}
+
+/**
+ * What to override on a connection profile's request so that the model does not think.
+ * Only a request through a profile can carry extra body fields; one through the current
+ * chat model cannot. Text Completion gets nothing: it sends a finished prompt, so there
+ * is no chat template for these fields to reach.
+ */
+function profileOverrides(profileId) {
+    const settings = getSettings();
+    if (!settings.noThinking) return {};
+    const context = SillyTavern.getContext();
+    const service = context.ConnectionManagerRequestService;
+    const profile = service.getProfile(profileId);
+    const api = service.validateProfile(profile);
+    if (api.selected !== 'openai') return {};
+
+    if (api.source === 'custom') {
+        // A newer profile carries its Custom connection; an older one falls back on the current settings.
+        const existing = profile['custom-connection']?.settings?.custom_include_body ?? context.chatCompletionSettings?.custom_include_body;
+        return { custom_include_body: includeBodyWith(existing, NO_THINKING_BODY) };
+    }
+
+    let saved = {};
+    try {
+        const parsed = JSON.parse(profile['additional-parameters'] || '{}');
+        if (isPlainObject(parsed)) saved = parsed;
+    } catch {
+        // Nothing usable was saved.
+    }
+    return { additional_parameters: { ...saved, include_body: includeBodyWith(saved.include_body, NO_THINKING_BODY) } };
+}
+
 /** Sends one extraction request to the model chosen in the settings. */
 async function generate({ system, prompt, schema, name }) {
     const context = SillyTavern.getContext();
@@ -113,6 +166,7 @@ async function generate({ system, prompt, schema, name }) {
             [{ role: 'system', content: system }, { role: 'user', content: prompt }],
             responseLength,
             { stream: false, extractData: true, includePreset: true, includeInstruct: true },
+            profileOverrides(settings.profileId),
         );
         return typeof result === 'string' ? result : (result?.content ?? '');
     }
@@ -420,6 +474,7 @@ async function addSettings() {
 
     checkbox('state_ledger_enabled', 'enabled');
     checkbox('state_ledger_notify', 'notify');
+    checkbox('state_ledger_no_thinking', 'noThinking');
     number('state_ledger_response_length', 'responseLength');
     number('state_ledger_near_depth', 'nearDepth');
     number('state_ledger_near_budget', 'nearBudget');

@@ -25,6 +25,11 @@
                 <label for="state_ledger_profile">Connection profile</label>
                 <select id="state_ledger_profile" class="text_pole"></select>
                 <small>A separate model avoids reprocessing the whole prompt on local backends that keep one cache.</small>
+                <label class="checkbox_label" for="state_ledger_no_thinking">
+                    <input id="state_ledger_no_thinking" type="checkbox" />
+                    <span>Turn off thinking for this model</span>
+                </label>
+                <small>Sends <code>chat_template_kwargs</code> with <code>enable_thinking: false</code> and <code>reasoning_effort: off</code> on the ledger's requests only. For Chat Completion profiles whose backend accepts it, such as llama.cpp, vLLM and TabbyAPI. Leave it off for backends that reject unknown fields.</small>
             </div>
 
             <label for="state_ledger_response_length">Longest answer when reading (tokens)</label>

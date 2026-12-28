@@ -87,6 +87,7 @@ For a chat that already has history, the ledger starts from the last few message
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | Model that reads the chat | The current chat model | Or a connection profile. A separate model avoids reprocessing the whole prompt on local backends that keep a single cache. |
+| Turn off thinking for this model | Off | Connection profiles only. See [Thinking models](#thinking-models). |
 | Current state: depth | 1 | Messages from the end of the chat |
 | Current state: token limit | 500 | 0 for none |
 | Story record: depth | 4 | |
@@ -94,6 +95,25 @@ For a chat that already has history, the ledger starts from the last few message
 | Forget a pose after this many messages | 8 | 0 keeps poses until they change |
 | Update the story record every N turns | 8 | Also happens on every scene change |
 | Most messages read in one go | 4 | Caps the cost of the first turn on a long chat |
+
+### Thinking models
+
+Reading the chat is form-filling. A model that thinks first spends time and tokens on it and gains nothing, so thinking is best switched off for the model that reads.
+
+With a connection profile chosen as the reading model, tick **Turn off thinking for this model**. The ledger's requests then carry these body fields, and nothing else you send through that profile is affected:
+
+```yaml
+chat_template_kwargs:
+  enable_thinking: false
+  reasoning_effort: off
+```
+
+Chat templates disagree on the name of the switch, so both are sent; a template ignores the one it does not know.
+
+- **Where it works:** Chat Completion profiles whose backend passes `chat_template_kwargs` to the template, such as llama.cpp, vLLM and TabbyAPI. Leave it off for services that reject unknown fields.
+- **Your profile's own additional parameters are kept.** These fields are added after them.
+- **Not with "The current chat model".** SillyTavern gives an extension no way to add body fields to a request made through the current connection. Create a profile for the same model and choose that.
+- **Not with Text Completion profiles.** They send a finished prompt, so there is no chat template for the fields to reach.
 
 ### Slash commands
 
@@ -118,7 +138,7 @@ Whether this helps depends on whether your model can fill in the form correctly.
 node tools/replay.mjs "path/to/chat.jsonl" --endpoint http://localhost:11434/v1 --model your-model --show 63
 ```
 
-It reports how many operations the ledger refused and how many answers it could not read. `--dry` prints the prompts without calling a model, and `--help` lists the options.
+It reports how many operations the ledger refused and how many answers it could not read. `--dry` prints the prompts without calling a model, `--no-thinking` sends the same fields as the setting above, and `--help` lists the options.
 
 Expectations can be checked automatically with `--fixtures file.json`:
 

@@ -21,6 +21,13 @@ let confirmAnswer = 1;
 let saves = { chat: 0, metadata: 0, settings: 0 };
 let toasts = [];
 let context;
+/** Connection profiles of the stand-in, by id, in the shapes SillyTavern 1.20.1 stores them. */
+let profiles = {};
+const API_MAP = {
+    custom: { selected: 'openai', source: 'custom' },
+    openrouter: { selected: 'openai', source: 'openrouter' },
+    llamacpp: { selected: 'textgenerationwebui', type: 'llamacpp' },
+};
 
 function newContext(chat) {
     return {
@@ -40,12 +47,18 @@ function newContext(chat) {
             return JSON.stringify(slow ? {} : (script[shown.at(-1)] ?? {}));
         },
         ConnectionManagerRequestService: {
-            sendRequest: async (profileId, messages) => {
-                modelCalls.push({ profileId, shown: [], roles: messages.map(message => message.role) });
+            sendRequest: async (profileId, messages, maxTokens, custom, overridePayload) => {
+                modelCalls.push({ profileId, shown: [], roles: messages.map(message => message.role), overridePayload });
                 return { content: '{}' };
             },
+            getProfile: id => {
+                if (!profiles[id]) throw new Error(`Profile not found (ID: ${id})`);
+                return profiles[id];
+            },
+            validateProfile: profile => API_MAP[profile.api],
             handleDropdown: () => {},
         },
+        chatCompletionSettings: { custom_include_body: '' },
         saveSettingsDebounced: () => { saves.settings++; },
         saveChat: async () => { saves.chat++; },
         saveMetadata: async () => { saves.metadata++; },
@@ -76,7 +89,8 @@ const SETUP = {
     positions: [{ a: 'mara', relation: 'across from', b: 'ren', distance: 'a few steps' }],
 };
 
-globalThis.SillyTavern = { getContext: () => context };
+// JSON is valid YAML, so the stand-in parser reads the JSON the tests give it.
+globalThis.SillyTavern = { getContext: () => context, libs: { yaml: { parse: text => JSON.parse(text) } } };
 globalThis.toastr = { warning: (...args) => toasts.push(['warning', ...args]), error: (...args) => toasts.push(['error', ...args]), info: () => {} };
 // The settings drawer needs a browser. Reporting it as already present skips building it.
 globalThis.document = { getElementById: () => ({}) };
@@ -91,6 +105,7 @@ beforeEach(async () => {
     confirmAnswer = 1;
     saves = { chat: 0, metadata: 0, settings: 0 };
     toasts = [];
+    profiles = { abc: { id: 'abc', api: 'custom' } };
     context = newContext([
         story('Ren stands at the foot of the cellar stairs.', 't0'),
         user('I sit down on a crate, across from him.', 't1'),
@@ -226,7 +241,83 @@ test('a broken context cannot make the interceptor throw', async () => {
 test('a connection profile is used when one is chosen', async () => {
     context.extensionSettings[KEY] = { source: 'profile', profileId: 'abc' };
     await intercept(promptView(context.chat));
-    assert.deepEqual(modelCalls[0], { profileId: 'abc', shown: [], roles: ['system', 'user'] });
+    assert.deepEqual(modelCalls[0], { profileId: 'abc', shown: [], roles: ['system', 'user'], overridePayload: {} });
+});
+
+const NO_THINKING = { chat_template_kwargs: { enable_thinking: false, reasoning_effort: 'off' } };
+const useProfile = (id, extra = {}) => { context.extensionSettings[KEY] = { source: 'profile', profileId: id, noThinking: true, ...extra }; };
+
+test('thinking is switched off on a Custom profile, keeping the profile\'s own parameters', async () => {
+    profiles.abc = { id: 'abc', api: 'custom', 'custom-connection': { version: 1, settings: { custom_include_body: '{"top_k": 40, "chat_template_kwargs": {"add_bos": true}}' } } };
+    useProfile('abc');
+    await intercept(promptView(context.chat));
+
+    const override = modelCalls[0].overridePayload;
+    assert.deepEqual(Object.keys(override), ['custom_include_body']);
+    // A list of mappings, merged in order on the server: the profile's first, the ledger's last.
+    assert.deepEqual(JSON.parse(override.custom_include_body), [{ top_k: 40, chat_template_kwargs: { add_bos: true } }, NO_THINKING]);
+    assert.equal(modelCalls.length, 2, 'both the fast and the slow request carry it');
+    assert.deepEqual(modelCalls[1].overridePayload, override);
+});
+
+test('a Custom profile without parameters of its own sends just the two fields', async () => {
+    useProfile('abc');
+    await intercept(promptView(context.chat));
+    assert.deepEqual(JSON.parse(modelCalls[0].overridePayload.custom_include_body), [NO_THINKING]);
+
+    // An older profile has no connection of its own; the current settings stand in for it.
+    modelCalls = [];
+    context.chat[1].extra = {};
+    context.chatCompletionSettings.custom_include_body = '{"seed": 7}';
+    await intercept(promptView(context.chat));
+    assert.deepEqual(JSON.parse(modelCalls[0].overridePayload.custom_include_body), [{ seed: 7 }, NO_THINKING]);
+});
+
+test('other Chat Completion sources get it through their additional parameters', async () => {
+    profiles.router = { id: 'router', api: 'openrouter', 'additional-parameters': '{"include_body": "{\\"seed\\": 7}", "exclude_body": "top_k"}' };
+    useProfile('router');
+    await intercept(promptView(context.chat));
+
+    const { additional_parameters: parameters, ...rest } = modelCalls[0].overridePayload;
+    assert.deepEqual(rest, {});
+    assert.equal(parameters.exclude_body, 'top_k', 'what the profile removes is still removed');
+    assert.deepEqual(JSON.parse(parameters.include_body), [{ seed: 7 }, NO_THINKING]);
+});
+
+test('a Text Completion profile is sent nothing extra, and the switch defaults to off', async () => {
+    profiles.local = { id: 'local', api: 'llamacpp' };
+    useProfile('local');
+    await intercept(promptView(context.chat));
+    assert.deepEqual(modelCalls[0].overridePayload, {});
+
+    modelCalls = [];
+    context.chat[1].extra = {};
+    context.extensionSettings[KEY] = { source: 'profile', profileId: 'abc' };
+    await intercept(promptView(context.chat));
+    assert.equal(context.extensionSettings[KEY].noThinking, false);
+    assert.deepEqual(modelCalls[0].overridePayload, {});
+});
+
+test('parameters of the profile that cannot be read do not stop the request', async () => {
+    profiles.abc = { id: 'abc', api: 'custom', 'custom-connection': { version: 1, settings: { custom_include_body: 'top_k: [unclosed' } } };
+    useProfile('abc');
+    const warn = console.warn;
+    console.warn = () => {};
+    try {
+        await intercept(promptView(context.chat));
+    } finally {
+        console.warn = warn;
+    }
+    assert.deepEqual(JSON.parse(modelCalls[0].overridePayload.custom_include_body), [NO_THINKING]);
+    assert.match(prompts.state_ledger_near.value, /^$/, 'the stand-in answered with an empty form');
+    assert.equal(toasts.length, 0);
+});
+
+test('the current chat model cannot carry the fields, so nothing changes there', async () => {
+    context.extensionSettings[KEY] = { source: 'main', noThinking: true };
+    await intercept(promptView(context.chat));
+    assert.equal(modelCalls[0].schema, 'state_update');
+    assert.equal(modelCalls[0].overridePayload, undefined, 'the request went through generateRaw');
 });
 
 test('settings gain new keys without losing saved ones', async () => {

@@ -129,10 +129,28 @@ test('replay can start part-way, skip the schema and stay quiet', async () => {
             assert.match(result.stdout, /Summary: 1 turn\(s\), 1 model call\(s\)/);
             assert.equal(model.requests.length, 1);
             assert.equal(model.requests[0].body.response_format, undefined);
+            assert.equal(model.requests[0].body.chat_template_kwargs, undefined, 'thinking is left alone unless asked');
             assert.equal(model.requests[0].authorization, undefined);
             const prompt = model.requests[0].body.messages[1].content;
             assert.match(prompt, /NEWEST MESSAGES[^\n]*\n\[#2 STORY/);
             assert.doesNotMatch(prompt.split('NEWEST MESSAGES')[1], /\[#1 /, 'messages before --from are not read');
+        });
+    } finally {
+        model.server.close();
+    }
+});
+
+test('--no-thinking sends the fields that switch thinking off, on every request', async () => {
+    const model = await startModel();
+    try {
+        await withFiles(async ({ chatPath }) => {
+            const result = await run([chatPath, '--endpoint', model.url, '--model', 'stand-in', '--no-thinking', '--to', '1', '--quiet']);
+            assert.equal(result.code, 0);
+            assert.equal(model.requests.length, 2);
+            for (const request of model.requests) {
+                assert.deepEqual(request.body.chat_template_kwargs, { enable_thinking: false, reasoning_effort: 'off' });
+                assert.equal(request.body.response_format.type, 'json_schema', 'the schema is still sent');
+            }
         });
     } finally {
         model.server.close();

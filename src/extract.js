@@ -17,6 +17,15 @@ import {
 
 const ASKED_RELATIONS = RELATIONS.slice(0, 10);
 
+/**
+ * Request-body fields that switch off thinking on models whose chat template supports it.
+ * Reading the chat is form-filling: thinking adds time and tokens and nothing else.
+ * Two keys because templates disagree on the name; a template ignores the one it does not know.
+ */
+export const NO_THINKING_BODY = Object.freeze({
+    chat_template_kwargs: Object.freeze({ enable_thinking: false, reasoning_effort: 'off' }),
+});
+
 // ---------------------------------------------------------------------------
 // Forms
 // ---------------------------------------------------------------------------
