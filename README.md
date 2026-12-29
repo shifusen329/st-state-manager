@@ -59,6 +59,20 @@ Both have a token limit. Position lines are never cut.
 - **Edits and deletes are picked up on their own.** What was read is stored on the messages with a fingerprint of their text; when the text changes, that stretch is read again.
 - **The model never rewrites the ledger.** It fills in a form saying what changed. Code turns that into operations, checks every one, and refuses what does not fit, such as an unknown character or contact between two people recorded as across the room from each other.
 
+## The character card
+
+A new chat does not start from nothing. With your first message, before anything else is read, the extension reads the character card into the World layer: who the characters are, what they look like, what they want, how they stand to each other, and what the card says about the world.
+
+Then it reads the opening message and your first message as usual. The opening message is whichever greeting is in the chat, the first message or an alternate one, so the scene and positions come from the greeting you chose. Where the greeting and the card disagree, the greeting wins, as does everything the story establishes later.
+
+- **Fields read:** description, personality, scenario, and your persona. In a group chat, every member's card.
+- **Left out:** example dialogue, which shows a style and not events; creator notes; system and post-history prompts; the character's lorebook.
+- **Cost:** one extra model call on the first turn of a chat, so three calls there instead of two. Later turns are unchanged.
+- **Long chats joined part-way are not seeded.** The card describes the start of the story, and stated as current it would be wrong. **Rebuild from whole chat** reads the card first; the panel's **Read character card** button reads it on its own.
+- **An edited card is reported, not re-read.** The panel says the card changed since it was read and offers to read it again.
+
+The setting **Read the character card at the start of a chat** switches this off.
+
 ## Installation
 
 In SillyTavern, open **Extensions → Install extension** and paste:
@@ -87,6 +101,7 @@ For a chat that already has history, the ledger starts from the last few message
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | Model that reads the chat | The current chat model | Or a connection profile. A separate model avoids reprocessing the whole prompt on local backends that keep a single cache. |
+| Read the character card at the start of a chat | On | See [The character card](#the-character-card). |
 | Turn off thinking for this model | Off | Connection profiles only. See [Thinking models](#thinking-models). |
 | Current state: depth | 1 | Messages from the end of the chat |
 | Current state: token limit | 500 | 0 for none |
@@ -120,9 +135,10 @@ Chat templates disagree on the name of the switch, so both are sent; a template 
 | Command | Does |
 | --- | --- |
 | `/ledger` | Opens the panel |
-| `/ledger-show part=near\|far\|json` | Returns that part of the ledger as text |
+| `/ledger-show part=near\|far\|json\|card` | Returns that part of the ledger as text. `card` returns whether the character card was read: `read`, `changed`, `none` or `unavailable`. |
 | `/ledger-set path=cast.mara.role smuggler captain` | Corrects one value |
-| `/ledger-rebuild` | Reads the whole chat again; asks first |
+| `/ledger-card` | Reads the character card now, replacing what was read from it before |
+| `/ledger-rebuild` | Reads the whole chat again, card included; asks first |
 
 Paths look like `cast.<id>.role`, `moment.chars.<id>.posture`, `items.<id>.holder`, `relations.<a>><b>.stance`, `scene.time`. The panel lists the path of every value.
 
@@ -139,6 +155,8 @@ node tools/replay.mjs "path/to/chat.jsonl" --endpoint http://localhost:11434/v1 
 ```
 
 It reports how many operations the ledger refused and how many answers it could not read. `--dry` prints the prompts without calling a model, `--no-thinking` sends the same fields as the setting above, and `--help` lists the options.
+
+A saved chat does not contain the character card. To replay with it, export the card as JSON and pass `--card card.json`, with `--persona "..."` for your own character's description.
 
 Expectations can be checked automatically with `--fixtures file.json`:
 
@@ -183,7 +201,7 @@ runs the tests with Node's built-in runner. There are no dependencies.
 ## Data
 
 - Operations are stored in each chat's messages, under `extra.state_ledger`.
-- Pins are stored in the chat's metadata.
+- Pins, and what was read from the character card, are stored in the chat's metadata.
 - Settings are stored with SillyTavern's extension settings.
 
 **Clean extension data** removes the settings and what is stored in the chat that is open. It cannot reach your other chats; open one and use **Clear this chat** in the panel to remove its ledger.

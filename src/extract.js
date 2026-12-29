@@ -12,7 +12,7 @@
 
 import {
     DISTANCES, FACINGS, GARMENT_STATES, POSTURES, RELATIONS, THREAD_KINDS, THREAD_STATUS,
-    applyBatch, displayName, resolveId, slug,
+    applyBatch, displayName, emptyLedger, resolveId, slug,
 } from './ledger.js';
 
 const ASKED_RELATIONS = RELATIONS.slice(0, 10);
@@ -163,6 +163,16 @@ How to fill in the form:
 
 Answer with the filled-in JSON form and nothing else.`;
 
+/** The part of the slow form's guidance that the message pass and the card pass share. */
+const RECORD_GUIDE = `- characters: one entry for each character about whom something lasting was established.
+  - name, and handle for someone without a name, for example "one-eyed sailor".
+  - aliases_add: other names, titles and misspellings used for the same character.
+  - role: who they are in the story. look_add: lasting appearance, such as hair, eyes, build, scars. facts_add: background facts.
+  - status: for example alive, dead, missing, pregnant. where: where they are when they are not in the scene.
+  - goal: what they openly want. hidden_goal: what they want but are keeping secret.
+- relations: one entry per direction. stage is how far the relationship has come, for example strangers, allies, lovers, betrothed. stance is the current attitude, for example "wary truce". calls is how "from" addresses "to", for example "my Lord". agreements are promises, truces and deals now in force between them.
+- knowledge: a fact that matters because of who knows it: a secret, a name someone has learned, or something that has already been explained to someone. known_by and not_known_by hold character ids.`;
+
 const SLOW_SYSTEM = `You keep the long-term record for an ongoing story, so that the storyteller never contradicts what has already been established. You do not write the story.
 
 You get the current record and a stretch of recent messages. Work out what these messages established that is not in the record yet, or that changes it, and fill in the form. Leave a field empty, or a list empty, when there is nothing new. Do not repeat what the record already says.
@@ -171,19 +181,34 @@ ${READING_RULES}
 
 How to fill in the form:
 - Ids: use the ids from the record. Give a short new id to anyone or anything that is not in it yet.
-- characters: one entry for each character about whom something lasting was established.
-  - name, and handle for someone without a name, for example "one-eyed sailor".
-  - aliases_add: other names, titles and misspellings used for the same character.
-  - role: who they are in the story. look_add: lasting appearance, such as hair, eyes, build, scars. facts_add: background facts.
-  - status: for example alive, dead, missing, pregnant. where: where they are when they are not in the scene.
-  - goal: what they openly want. hidden_goal: what they want but are keeping secret.
-- relations: one entry per direction. stage is how far the relationship has come, for example strangers, allies, lovers, betrothed. stance is the current attitude, for example "wary truce". calls is how "from" addresses "to", for example "my Lord". agreements are promises, truces and deals now in force between them.
-- knowledge: a fact that matters because of who knows it: a secret, a name someone has learned, or something that has already been explained to someone. known_by and not_known_by hold character ids.
+${RECORD_GUIDE}
 - threads: goals, plans, promises, orders, appointments and leads. kind is one of ${THREAD_KINDS.join(', ')}. status is one of ${THREAD_STATUS.join(', ')}. Update the status of a thread from the record when it was completed, failed or abandoned.
 - places: named places. belongs_to is who rules or owns it. within is the larger place it is part of. route is distance and direction from somewhere else, for example "three days north of the outpost".
 - items: who owns an item when that is not who carries it, and what the item is or does.
 - outcomes_add: events that are now over and decided, each as one sentence, for example "Mara won the duel and was not hurt".
 - facts_add: rules of the world, numbers and dates that were stated, each as one sentence. Keep numbers and units exactly as given.
+
+Answer with the filled-in JSON form and nothing else.`;
+
+const SEED_SYSTEM = `You set up the long-term record for a story that is about to begin, so that the storyteller never contradicts what was established before it started. You do not write the story.
+
+You get the character card: text written in advance about the characters, the world and the situation the story starts from. Work out the lasting facts it establishes and fill in the form. Leave a field empty, or a list empty, when the card says nothing about it.
+
+How to read the card:
+- Record only what the card states. Do not guess and do not add to it.
+- Cards often contain instructions to the storyteller about how to write or how to behave. Skip those. Record facts about people, places and the world.
+- The scenario says where the story starts. Record the lasting facts in it. Leave out who is standing where and what is happening at this very moment: the opening message of the story will say that.
+- The player's character is a character like any other. Record what the card says about them.
+- A card may describe a narrator or game master who tells the story without being a person in it. Do not record a narrator as a character.
+
+How to fill in the form:
+- Ids: give every character, place and thread a short id, for example the first name in lower case. Use the same id wherever you mention them again.
+${RECORD_GUIDE}
+- threads: goals, plans, promises, orders, appointments and leads that are open when the story starts. kind is one of ${THREAD_KINDS.join(', ')}. status is open.
+- places: named places. belongs_to is who rules or owns it. within is the larger place it is part of. route is distance and direction from somewhere else, for example "three days north of the outpost".
+- items: leave this list empty.
+- outcomes_add: events from before the story that are over and decided, each as one sentence.
+- facts_add: rules of the world, numbers and dates that the card states, each as one sentence. Keep numbers and units exactly as given.
 
 Answer with the filled-in JSON form and nothing else.`;
 
@@ -307,6 +332,37 @@ export function buildFastPrompt({ ledger, messages, earlier = [], userName = '' 
 /** The prompt of the occasional pass over what rarely changes. */
 export function buildSlowPrompt({ ledger, messages, userName = '' }) {
     return buildPrompt({ system: SLOW_SYSTEM, record: recordForSlow(ledger), earlier: [], messages, userName, form: SLOW_FORM });
+}
+
+/**
+ * @typedef {object} Card A character card, as titled pieces of text
+ * @property {{ title: string, text: string }[]} sections For example "Character: Mara", "Scenario", "The player's character: Ren"
+ */
+
+/** Shortens the sections of a card to a total length, each in proportion to its size. */
+function capSections(sections, maxChars) {
+    const usable = sections
+        .map(section => ({ title: String(section?.title ?? '').trim(), text: String(section?.text ?? '').trim() }))
+        .filter(section => section.text);
+    const total = usable.reduce((sum, section) => sum + section.text.length, 0);
+    if (!(maxChars > 0) || total <= maxChars) return usable;
+    return usable.map(section => {
+        const share = Math.max(200, Math.floor(maxChars * section.text.length / total));
+        return section.text.length <= share ? section : { ...section, text: `${section.text.slice(0, share).trimEnd()} [...]` };
+    });
+}
+
+/**
+ * The prompt that reads a character card into the long-term record, before the story starts.
+ * @param {object} params
+ * @param {Card} params.card The card
+ * @param {number} [params.maxChars] Longest card text to send; longer cards are shortened section by section
+ * @returns {{ system: string, prompt: string }}
+ */
+export function buildSeedPrompt({ card, maxChars = 12000 }) {
+    const sections = capSections(card?.sections ?? [], maxChars);
+    const body = sections.map(section => `[${section.title || 'Card'}]\n${section.text}`).join('\n\n');
+    return { system: SEED_SYSTEM, prompt: `CHARACTER CARD\n${body}\n\nFORM\n${SLOW_FORM}` };
 }
 
 // ---------------------------------------------------------------------------
@@ -613,4 +669,20 @@ export async function extract({ ledger, messages, earlier = [], userName = '', g
     else problems.push('The model did not return a readable form for the long-term record.');
 
     return { ops, slow: Boolean(slowForm), problems };
+}
+
+/**
+ * Reads a character card and returns the operations that seed the long-term record.
+ * @param {object} params
+ * @param {Card} params.card The card
+ * @param {Generate} params.generate How to reach the model
+ * @param {number} [params.maxChars] Longest card text to send
+ * @returns {Promise<{ ops: object[], problems: string[] }>}
+ */
+export async function extractSeed({ card, generate, maxChars = 12000 }) {
+    const request = buildSeedPrompt({ card, maxChars });
+    const form = parseJson(await generate({ ...request, schema: SLOW_SCHEMA, name: 'card_record' }));
+    if (!form) return { ops: [], problems: ['The model did not return a readable form for the character card.'] };
+    // The card is read against an empty record: nothing exists before it.
+    return { ops: slowFormToOps(form, emptyLedger()), problems: [] };
 }

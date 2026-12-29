@@ -52,14 +52,14 @@ function setup(overrides = {}) {
     const calls = [];
     const { ledger, rejected, notes } = ledgerOf();
     const state = {
-        ledger, rejected, notes, upTo: 1, pending: 0, problems: [], pins: { 'cast.mara.role': 'smuggler' }, busy: false,
+        ledger, rejected, notes, upTo: 1, pending: 0, problems: [], pins: { 'cast.mara.role': 'smuggler' }, card: 'unavailable', busy: false,
         near: renderNear(ledger), far: renderFar(ledger), ...overrides,
     };
     const record = name => async (...args) => { calls.push([name, ...args]); };
     const api = {
         read: () => state,
         setValue: record('setValue'), removeValue: record('removeValue'), setPin: record('setPin'), place: record('place'), unplace: record('unplace'),
-        readNow: record('readNow'), rebuild: record('rebuild'), clear: record('clear'),
+        readNow: record('readNow'), readCard: record('readCard'), rebuild: record('rebuild'), clear: record('clear'),
         stop: () => calls.push(['stop']),
         fail: error => calls.push(['fail', error.message]),
     };
@@ -183,4 +183,32 @@ test('an empty chat and a failing read are shown in words', () => {
 
     const broken = createPanel({ read: () => { throw new Error('chat not loaded'); } });
     assert.match(broken.element.text(), /could not be shown: chat not loaded/);
+});
+
+test('the panel says whether the character card was read and offers to read it', async () => {
+    const none = setup({ card: 'none' });
+    assert.match(none.panel.element.text(), /Read up to message 1\. Character card: not read\./);
+    await buttonNamed(none.panel, 'Read character card').listeners.click();
+    assert.deepEqual(none.calls.pop(), ['readCard']);
+
+    const read = setup({ card: 'read' });
+    assert.match(read.panel.element.text(), /Character card: read\./);
+    assert.ok(buttonNamed(read.panel, 'Read character card again'));
+    assert.equal(buttonNamed(read.panel, 'Read character card'), undefined);
+
+    const changed = setup({ card: 'changed' });
+    assert.match(changed.panel.element.text(), /Character card: changed since it was read\./);
+    await buttonNamed(changed.panel, 'Read character card again').listeners.click();
+    assert.deepEqual(changed.calls.pop(), ['readCard']);
+
+    const unavailable = setup({ card: 'unavailable' });
+    assert.doesNotMatch(unavailable.panel.element.text(), /Character card/);
+    assert.doesNotMatch(unavailable.panel.element.text(), /\bnull\b/);
+    assert.ok(buttonNamed(unavailable.panel, 'Read new messages'), 'the other buttons are still there');
+});
+
+test('values that came from the card say so', () => {
+    const { ledger } = fold([{ m: -1, by: 'card', ops: [{ op: 'new', kind: 'cast', id: 'ren', fields: { name: 'Ren', role: 'harbour guard' } }] }]);
+    const fromCard = setup({ ledger, rejected: [], notes: [], pins: {} });
+    assert.equal(rowFor(fromCard.panel, 'cast.ren.role').children[2].textContent, 'from the character card');
 });

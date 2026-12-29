@@ -21,6 +21,8 @@ let confirmAnswer = 1;
 let saves = { chat: 0, metadata: 0, settings: 0 };
 let toasts = [];
 let context;
+/** What the stand-in model answers when it is given a character card. */
+let cardAnswer = {};
 /** Connection profiles of the stand-in, by id, in the shapes SillyTavern 1.20.1 stores them. */
 let profiles = {};
 const API_MAP = {
@@ -41,9 +43,13 @@ function newContext(chat) {
         setExtensionPrompt: (key, value, position, depth, scan, role) => { prompts[key] = { value, position, depth, scan, role }; },
         generateRaw: async ({ prompt, systemPrompt, jsonSchema, responseLength }) => {
             if (modelFails) throw new Error('no connection');
+            if (jsonSchema?.name === 'card_record') {
+                modelCalls.push({ card: true, prompt, schema: jsonSchema.name });
+                return JSON.stringify(cardAnswer);
+            }
             const shown = [...prompt.split('NEWEST MESSAGES')[1].matchAll(/\[#(\d+) /g)].map(match => Number(match[1]));
             const slow = systemPrompt.includes('long-term record');
-            modelCalls.push({ slow, shown, schema: jsonSchema?.name, responseLength });
+            modelCalls.push({ slow, shown, schema: jsonSchema?.name, responseLength, prompt });
             return JSON.stringify(slow ? {} : (script[shown.at(-1)] ?? {}));
         },
         ConnectionManagerRequestService: {
@@ -62,6 +68,7 @@ function newContext(chat) {
         saveSettingsDebounced: () => { saves.settings++; },
         saveChat: async () => { saves.chat++; },
         saveMetadata: async () => { saves.metadata++; },
+        saveMetadataDebounced: () => { saves.metadata++; },
         callGenericPopup: async () => confirmAnswer,
         POPUP_TYPE: { TEXT: 1, CONFIRM: 2 },
         POPUP_RESULT: { AFFIRMATIVE: 1, NEGATIVE: 0 },
@@ -106,6 +113,7 @@ beforeEach(async () => {
     saves = { chat: 0, metadata: 0, settings: 0 };
     toasts = [];
     profiles = { abc: { id: 'abc', api: 'custom' } };
+    cardAnswer = {};
     context = newContext([
         story('Ren stands at the foot of the cellar stairs.', 't0'),
         user('I sit down on a crate, across from him.', 't1'),
@@ -117,7 +125,7 @@ const intercept = (promptChat, type = 'normal') => globalThis.stateLedgerInterce
 
 test('activation registers the interceptor, the commands and the wand entry once', async () => {
     assert.equal(typeof globalThis.stateLedgerIntercept, 'function');
-    assert.deepEqual(Object.keys(commands).sort(), ['action:state-ledger:open', 'ledger', 'ledger-rebuild', 'ledger-set', 'ledger-show']);
+    assert.deepEqual(Object.keys(commands).sort(), ['action:state-ledger:open', 'ledger', 'ledger-card', 'ledger-rebuild', 'ledger-set', 'ledger-show']);
     assert.equal(commands['action:state-ledger:open'].place, 'wand');
     assert.equal(typeof handlers.chat_id_changed, 'function');
     const before = commands.ledger;
@@ -130,6 +138,7 @@ test('a normal turn reads the new messages and injects both blocks', async () =>
 
     assert.deepEqual(modelCalls.map(call => [call.slow, call.shown, call.schema]), [[false, [0, 1], 'state_update'], [true, [0, 1], 'record_update']]);
     assert.equal(modelCalls[0].responseLength, 1200);
+    assert.equal(await commands['ledger-show'].callback({ part: 'card' }), 'unavailable', 'this chat has no character card');
 
     const near = prompts.state_ledger_near;
     assert.equal(near.position, 1, 'in-chat position');
@@ -407,4 +416,194 @@ test('"Clean extension data" removes the settings and what the open chat stored'
     assert.equal(context.chatMetadata[KEY], undefined);
     assert.ok(context.chat.every(message => !Object.hasOwn(message.extra, KEY)));
     assert.equal(prompts.state_ledger_near.value, '');
+});
+
+// ---------------------------------------------------------------------------
+// The character card
+// ---------------------------------------------------------------------------
+
+/** Card fields by character index, as getCharacterCardFields returns them: placeholders already replaced. */
+let cardFields = {};
+let unshallowed = [];
+
+const IN_CELLAR = { scene: { place: 'Cellar' }, arrived: ['mara', 'ren'] };
+
+function giveCharacter() {
+    unshallowed = [];
+    cardFields = {
+        0: {
+            description: 'Ren is a harbour guard with a broken nose.',
+            personality: 'Gruff and tired.',
+            scenario: 'A cellar under the harbour, shortly before midnight.',
+            persona: 'Mara is a smuggler with red hair.',
+            mesExamples: '<START>\nRen: This is example dialogue and must never be sent.',
+            creatorNotes: 'Notes for whoever downloads the card.',
+        },
+    };
+    Object.assign(context, {
+        characterId: '0',
+        name2: 'Ren',
+        characters: [{ name: 'Ren', avatar: 'ren.png' }, { name: 'Ivo', avatar: 'ivo.png' }],
+        groups: [],
+        groupId: null,
+        getCharacterCardFields: ({ chid }) => cardFields[chid] ?? {},
+        unshallowCharacter: async chid => { unshallowed.push(['character', chid]); },
+        unshallowGroupMembers: async id => { unshallowed.push(['group', id]); },
+    });
+    cardAnswer = {
+        characters: [
+            { id: 'mara', name: 'Mara', role: 'smuggler', look_add: ['red hair'] },
+            { id: 'ren', name: 'Ren', role: 'harbour guard', look_add: ['broken nose'] },
+        ],
+        facts_add: ['The story starts shortly before midnight'],
+    };
+    script = { 1: IN_CELLAR };
+}
+
+const cardCalls = () => modelCalls.filter(call => call.card);
+const cardState = () => commands['ledger-show'].callback({ part: 'card' });
+
+test('the first turn of a chat reads the card, then the opening messages', async () => {
+    giveCharacter();
+    assert.equal(await cardState(), 'none');
+    await intercept(promptView(context.chat));
+
+    assert.deepEqual(modelCalls.map(call => call.schema), ['card_record', 'state_update', 'record_update']);
+    const { prompt } = modelCalls[0];
+    assert.match(prompt, /\[Character: Ren\]\nRen is a harbour guard with a broken nose\./);
+    assert.match(prompt, /\[Personality of Ren\]\nGruff and tired\./);
+    assert.match(prompt, /\[Scenario\]\nA cellar under the harbour/);
+    assert.match(prompt, /\[The player's character: Mara\]\nMara is a smuggler with red hair\./);
+    assert.doesNotMatch(prompt, /example dialogue|Notes for whoever/, 'examples and creator notes stay out');
+    assert.deepEqual(unshallowed, [['character', '0']], 'the character was loaded in full first');
+    assert.match(modelCalls[1].prompt, /"id": "ren"/, 'the opening messages are read with the cast already known');
+
+    const seed = context.chatMetadata[KEY].seed;
+    assert.equal(seed.v, 1);
+    assert.ok(seed.sig && seed.ops.length);
+    assert.ok(saves.metadata >= 1);
+    assert.equal(await cardState(), 'read');
+
+    assert.match(prompts.state_ledger_near.value, /Present: Mara, Ren\./);
+    assert.match(prompts.state_ledger_far.value, /^Ren: Harbour guard\. Looks: broken nose\.$/m);
+    assert.match(prompts.state_ledger_far.value, /^Fact: The story starts shortly before midnight\.$/m);
+    assert.equal(toasts.length, 0);
+});
+
+test('later turns leave the card alone, even after it was edited', async () => {
+    giveCharacter();
+    await intercept(promptView(context.chat));
+    const seedBefore = context.chatMetadata[KEY].seed;
+    modelCalls = [];
+
+    context.chat.push(story('Ren nods.', 't2'), user('I wait.', 't3'));
+    await intercept(promptView(context.chat));
+    assert.equal(cardCalls().length, 0);
+
+    cardFields[0].description += ' He walks with a limp.';
+    assert.equal(await cardState(), 'changed');
+    context.chat.push(story('Ren shifts his weight.', 't4'), user('I watch him.', 't5'));
+    await intercept(promptView(context.chat));
+    assert.equal(cardCalls().length, 0, 'an edited card is reported, not re-read');
+    assert.equal(context.chatMetadata[KEY].seed, seedBefore);
+    assert.match(prompts.state_ledger_far.value, /Ren: Harbour guard/, 'what was read from the card is still injected');
+});
+
+test('/ledger-card reads the card again and replaces what was read from it', async () => {
+    giveCharacter();
+    await intercept(promptView(context.chat));
+    cardFields[0].description += ' He walks with a limp.';
+    cardAnswer.characters[1].look_add = ['broken nose', 'a limp'];
+    modelCalls = [];
+
+    await commands['ledger-card'].callback();
+    assert.equal(cardCalls().length, 1);
+    assert.match(cardCalls()[0].prompt, /He walks with a limp\./);
+    assert.equal(await cardState(), 'read');
+    assert.deepEqual(JSON.parse(await commands['ledger-show'].callback({ part: 'json' })).cast.ren.look, ['broken nose', 'a limp']);
+
+    // An answer that cannot be read leaves the earlier seed in place.
+    const kept = context.chatMetadata[KEY].seed;
+    cardAnswer = null;
+    await assert.rejects(commands['ledger-card'].callback(), /readable form for the character card/);
+    assert.equal(context.chatMetadata[KEY].seed, kept);
+});
+
+test('with the setting off the card is not read at the start, only on request', async () => {
+    giveCharacter();
+    context.extensionSettings[KEY] = { seedFromCard: false };
+    script = { 1: SETUP };
+    await intercept(promptView(context.chat));
+    assert.equal(cardCalls().length, 0);
+    assert.equal(context.chatMetadata[KEY]?.seed, undefined);
+    assert.equal(await cardState(), 'none');
+
+    await commands['ledger-card'].callback();
+    assert.equal(cardCalls().length, 1);
+    assert.equal(await cardState(), 'read');
+});
+
+test('a rebuild reads the card again; with the setting off it keeps the one it has', async () => {
+    giveCharacter();
+    await intercept(promptView(context.chat));
+    const first = context.chatMetadata[KEY].seed;
+    modelCalls = [];
+
+    await commands['ledger-rebuild'].callback();
+    assert.deepEqual(modelCalls.map(call => call.schema), ['card_record', 'state_update', 'record_update']);
+    assert.notEqual(context.chatMetadata[KEY].seed, first);
+    assert.deepEqual(context.chatMetadata[KEY].seed, first, 'the same card gives the same seed');
+
+    context.extensionSettings[KEY].seedFromCard = false;
+    const kept = context.chatMetadata[KEY].seed;
+    modelCalls = [];
+    await commands['ledger-rebuild'].callback();
+    assert.equal(cardCalls().length, 0);
+    assert.equal(context.chatMetadata[KEY].seed, kept);
+    assert.match(await commands['ledger-show'].callback({ part: 'far' }), /Ren: Harbour guard/);
+});
+
+test('a group chat reads the card of every member', async () => {
+    giveCharacter();
+    cardFields[1] = { description: 'Ivo is a fence with a grey beard.', personality: 'Patient.', scenario: cardFields[0].scenario, persona: cardFields[0].persona };
+    context.groupId = 'crew';
+    context.groups = [{ id: 'crew', members: ['ren.png', 'ivo.png', 'gone.png'], generation_mode: 0 }];
+    await intercept(promptView(context.chat));
+
+    const { prompt } = cardCalls()[0];
+    assert.match(prompt, /\[Character: Ren\]\nRen is a harbour guard/);
+    assert.match(prompt, /\[Character: Ivo\]\nIvo is a fence with a grey beard\./);
+    assert.match(prompt, /\[Personality of Ivo\]\nPatient\./);
+    assert.equal(prompt.match(/\[Scenario\]/g).length, 1, 'a scenario the members share is sent once');
+    assert.equal(prompt.match(/\[The player's character: Mara\]/g).length, 1);
+    assert.deepEqual(unshallowed, [['group', 'crew']]);
+});
+
+test('a group that joins its cards is read through one joined card', async () => {
+    giveCharacter();
+    cardFields[0] = { description: 'Ren is a harbour guard.\nIvo is a fence.', personality: '', scenario: 'The crew meets in the cellar.', persona: 'Mara is a smuggler.' };
+    cardFields[1] = { description: 'must not be asked for' };
+    context.groupId = 'crew';
+    context.groups = [{ id: 'crew', members: ['ren.png', 'ivo.png'], generation_mode: 1 }];
+    await intercept(promptView(context.chat));
+
+    const { prompt } = cardCalls()[0];
+    assert.match(prompt, /\[Characters: Ren, Ivo\]\nRen is a harbour guard\.\nIvo is a fence\./);
+    assert.doesNotMatch(prompt, /must not be asked for|\[Personalities\]/);
+});
+
+test('a card that fails to load never stops the generation', async () => {
+    giveCharacter();
+    context.getCharacterCardFields = () => { throw new Error('card not loaded'); };
+    script = { 1: SETUP };
+    const warn = console.warn;
+    console.warn = () => {};
+    try {
+        await assert.doesNotReject(intercept(promptView(context.chat)));
+    } finally {
+        console.warn = warn;
+    }
+    assert.equal(cardCalls().length, 0);
+    assert.match(prompts.state_ledger_near.value, /Mara: Sitting, on a crate\./, 'the story was still read and injected');
+    assert.equal(await cardState(), 'unavailable');
 });

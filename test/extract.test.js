@@ -236,3 +236,93 @@ test('extract reports an unreadable answer and returns no operations for it', as
     assert.equal(result.slow, false);
     assert.equal(result.problems.length, 2);
 });
+
+// ---------------------------------------------------------------------------
+// The character card
+// ---------------------------------------------------------------------------
+
+const CARD = {
+    sections: [
+        { title: 'Character: Mara', text: 'Mara is a smuggler with red hair and a scar on her chin. She secretly plans to sell the ledger to the harbourmaster.' },
+        { title: 'Personality of Mara', text: 'Dry, watchful, loyal to her crew.' },
+        { title: 'Scenario', text: 'Mara and Ren meet in a cellar under the harbour. The tide turns at midnight.' },
+        { title: "The player's character: Ren", text: 'Ren is a harbour guard who served ten years in the watch.' },
+    ],
+};
+
+test('the card prompt carries every section of the card and no messages', async () => {
+    const { buildSeedPrompt } = await import('../src/extract.js');
+    const { system, prompt } = buildSeedPrompt({ card: CARD });
+    assert.match(system, /story that is about to begin/);
+    assert.match(system, /instructions to the storyteller/);
+    assert.match(system, /the opening message of the story will say that/);
+    assert.match(prompt, /^CHARACTER CARD\n\[Character: Mara\]\nMara is a smuggler/);
+    assert.match(prompt, /\[Personality of Mara\]\nDry, watchful/);
+    assert.match(prompt, /\[Scenario\]\nMara and Ren meet in a cellar/);
+    assert.match(prompt, /\[The player's character: Ren\]\nRen is a harbour guard/);
+    assert.match(prompt, /FORM\n\{/);
+    assert.doesNotMatch(prompt, /NEWEST MESSAGES|CURRENT RECORD/);
+});
+
+test('a long card is shortened section by section, and empty sections are dropped', async () => {
+    const { buildSeedPrompt } = await import('../src/extract.js');
+    const long = { sections: [{ title: 'Character: Mara', text: 'a'.repeat(9000) }, { title: 'Scenario', text: 'b'.repeat(1000) }, { title: 'Personality of Mara', text: '   ' }] };
+    const { prompt } = buildSeedPrompt({ card: long, maxChars: 2000 });
+    const card = prompt.split('\n\nFORM\n')[0];
+    assert.ok(card.length < 2400, `card part is ${card.length} characters`);
+    assert.match(card, /a{1000,} \[\.\.\.\]/);
+    assert.match(card, /\[Scenario\]\nb{200,}/, 'the short section keeps a fair share');
+    assert.doesNotMatch(card, /Personality of Mara/);
+
+    const whole = buildSeedPrompt({ card: long, maxChars: 0 }).prompt;
+    assert.match(whole, /a{9000}/, 'no limit sends the card whole');
+});
+
+test('what the model makes of the card becomes the long-term record', async () => {
+    const { extractSeed } = await import('../src/extract.js');
+    const requests = [];
+    const result = await extractSeed({
+        card: CARD,
+        generate: async request => {
+            requests.push(request);
+            return JSON.stringify({
+                characters: [
+                    { id: 'mara', name: 'Mara', role: 'smuggler', look_add: ['red hair', 'scar on her chin'], hidden_goal: 'sell the ledger to the harbourmaster' },
+                    { id: 'ren', name: 'Ren', role: 'harbour guard', facts_add: ['served ten years in the watch'] },
+                ],
+                relations: [{ from: 'mara', to: 'ren', stage: 'strangers', stance: 'wary' }],
+                knowledge: [{ id: 'sale', fact: 'Mara plans to sell the ledger', known_by: ['mara'], not_known_by: ['ren'] }],
+                threads: [{ id: 'sale', what: 'sell the ledger to the harbourmaster', kind: 'goal', who: 'mara', status: 'open' }],
+                places: [{ id: 'cellar', name: 'Cellar', within: 'the harbour' }],
+                items: [{ id: 'ledger_book', notes: 'ignored: the card pass creates no items' }],
+                facts_add: ['The tide turns at midnight'],
+            });
+        },
+    });
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].name, 'card_record');
+    assert.equal(requests[0].schema, SLOW_SCHEMA);
+    assert.deepEqual(result.problems, []);
+
+    const { ledger, rejected } = fold([{ m: -1, by: 'card', ops: result.ops }]);
+    assert.deepEqual(rejected, []);
+    assert.equal(ledger.cast.mara.hidden_goal, 'sell the ledger to the harbourmaster');
+    assert.deepEqual(ledger.cast.mara.look, ['red hair', 'scar on her chin']);
+    assert.equal(ledger.cast.ren.role, 'harbour guard');
+    assert.deepEqual(ledger.relations['mara>ren'], { stage: 'strangers', stance: 'wary' });
+    assert.deepEqual(ledger.knowledge.sale.not_known_by, ['ren']);
+    assert.equal(ledger.threads.sale.status, 'open');
+    assert.equal(ledger.places.cellar.within, 'the harbour');
+    assert.deepEqual(ledger.facts, ['The tide turns at midnight']);
+    assert.deepEqual(ledger.items, {});
+    assert.deepEqual(ledger.scene.present, [], 'the card sets no scene');
+    assert.equal(ledger.src['cast.mara.role'].by, 'card');
+});
+
+test('an unreadable answer to the card yields no operations and says so', async () => {
+    const { extractSeed } = await import('../src/extract.js');
+    const result = await extractSeed({ card: CARD, generate: async () => 'I would rather not.' });
+    assert.deepEqual(result.ops, []);
+    assert.equal(result.problems.length, 1);
+    assert.match(result.problems[0], /character card/);
+});

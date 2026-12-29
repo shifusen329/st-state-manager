@@ -36,6 +36,15 @@ const ANSWERS = {
     },
 };
 
+/** What the stand-in model makes of the character card. */
+const CARD_ANSWER = {
+    characters: [
+        { id: 'mara', name: 'Mara', role: 'smuggler', look_add: ['red hair'] },
+        { id: 'ren', name: 'Ren', role: 'harbour guard', facts_add: ['served ten years in the watch'] },
+    ],
+    facts_add: ['The tide turns at midnight'],
+};
+
 function startModel() {
     const requests = [];
     const server = createServer((request, response) => {
@@ -45,9 +54,10 @@ function startModel() {
             const parsed = JSON.parse(body);
             requests.push({ url: request.url, authorization: request.headers.authorization, body: parsed });
             const prompt = parsed.messages[1].content;
-            const shown = [...prompt.split('NEWEST MESSAGES')[1].matchAll(/\[#(\d+) /g)].map(match => Number(match[1]));
-            const isSlow = parsed.messages[0].content.includes('long-term record');
-            const answer = isSlow ? {} : (ANSWERS[shown.at(-1)] ?? {});
+            const isCard = prompt.startsWith('CHARACTER CARD');
+            const shown = isCard ? [] : [...prompt.split('NEWEST MESSAGES')[1].matchAll(/\[#(\d+) /g)].map(match => Number(match[1]));
+            const isSlow = !isCard && parsed.messages[0].content.includes('long-term record for an ongoing story');
+            const answer = isCard ? CARD_ANSWER : isSlow ? {} : (ANSWERS[shown.at(-1)] ?? {});
             response.writeHead(200, { 'Content-Type': 'application/json' });
             // Wrapped in prose and a code fence, the way small models tend to answer.
             response.end(JSON.stringify({
@@ -188,4 +198,79 @@ test('replay explains bad input instead of crashing', async () => {
     const help = await run(['--help']);
     assert.equal(help.code, 0);
     assert.match(help.stdout, /Usage: node tools\/replay\.mjs/);
+});
+
+/** A character card as SillyTavern exports it, placeholders included. */
+const CARD_FILE = {
+    spec: 'chara_card_v2',
+    data: {
+        name: 'Ren',
+        description: '{{char}} is a harbour guard. {{char}} does not trust {{user}}.',
+        personality: 'Gruff.',
+        scenario: '{{user}} and {{char}} meet in a cellar.',
+        first_mes: 'This is the greeting and is read as a message, not as part of the card.',
+        mes_example: '<START>\n{{char}}: Example dialogue.',
+    },
+};
+
+test('--card reads the character card before the first turn', async () => {
+    const model = await startModel();
+    try {
+        await withFiles(async ({ dir, chatPath }) => {
+            const cardPath = join(dir, 'ren.json');
+            await writeFile(cardPath, JSON.stringify(CARD_FILE));
+
+            const result = await run([chatPath, '--endpoint', model.url, '--model', 'stand-in', '--card', cardPath, '--persona', '{{user}} is a smuggler.', '--to', '1']);
+            assert.equal(result.code, 0);
+            assert.equal(result.stderr, '');
+
+            assert.equal(model.requests.length, 3, 'card, opening messages, story record');
+            const card = model.requests[0].body.messages[1].content;
+            assert.match(card, /^CHARACTER CARD\n\[Character: Ren\]\nRen is a harbour guard\. Ren does not trust Mara\./);
+            assert.match(card, /\[Scenario\]\nMara and Ren meet in a cellar\./);
+            assert.match(card, /\[The player's character: Mara\]\nMara is a smuggler\./);
+            assert.doesNotMatch(card, /\{\{|greeting|Example dialogue/);
+            assert.match(model.requests[0].body.messages[0].content, /story that is about to begin/);
+
+            assert.match(result.stdout, /^Character card: \d+ operation\(s\)\.$/m);
+            assert.match(result.stdout, /^Ren: Harbour guard\. served ten years in the watch\.$/m);
+            assert.match(result.stdout, /^Fact: The tide turns at midnight\.$/m);
+            assert.match(result.stdout, /^Mara: Smuggler\. Looks: red hair\.$/m);
+        });
+    } finally {
+        model.server.close();
+    }
+});
+
+test('--card also applies when the replay starts part-way, and shows in a dry run', async () => {
+    const model = await startModel();
+    try {
+        await withFiles(async ({ dir, chatPath }) => {
+            const cardPath = join(dir, 'ren.json');
+            // The older flat layout, without a `data` object.
+            await writeFile(cardPath, JSON.stringify({ name: 'Ren', description: 'Ren is a harbour guard.' }));
+
+            const partWay = await run([chatPath, '--endpoint', model.url, '--model', 'stand-in', '--card', cardPath, '--from', '2', '--slow-every', '0', '--quiet']);
+            assert.equal(partWay.code, 0);
+            assert.match(model.requests[0].body.messages[1].content, /^CHARACTER CARD\n\[Character: Ren\]\nRen is a harbour guard\./);
+            assert.equal(model.requests.length, 2);
+
+            const dry = await run([chatPath, '--card', cardPath, '--dry']);
+            assert.equal(dry.code, 0);
+            assert.ok(dry.stdout.indexOf('===== card_record: SYSTEM =====') < dry.stdout.indexOf('===== state_update: SYSTEM ====='), 'the card prompt comes first');
+            assert.match(dry.stdout, /Dry run: 3 prompt\(s\)/);
+
+            const missing = await run([chatPath, '--card', join(dir, 'nope.json'), '--dry']);
+            assert.equal(missing.code, 2);
+            assert.match(missing.stderr, /could not be read as JSON/);
+
+            const emptyPath = join(dir, 'empty.json');
+            await writeFile(emptyPath, JSON.stringify({ data: { name: 'Ren', first_mes: 'Hello.' } }));
+            const empty = await run([chatPath, '--card', emptyPath, '--dry']);
+            assert.equal(empty.code, 2);
+            assert.match(empty.stderr, /has no description, personality or scenario/);
+        });
+    } finally {
+        model.server.close();
+    }
 });

@@ -61,6 +61,12 @@
             </div>
             <small>A pose is posture, position, contact and restraint. 0 keeps poses until they change. The story record is also updated on every scene change.</small>
 
+            <label class="checkbox_label" for="state_ledger_seed">
+                <input id="state_ledger_seed" type="checkbox" />
+                <span>Read the character card at the start of a chat</span>
+            </label>
+            <small>One extra model call with your first message. It records who the characters are and what the card establishes, before the opening message is read.</small>
+
             <label for="state_ledger_style">Fixed line about narration (optional)</label>
             <input id="state_ledger_style" class="text_pole" type="text" placeholder="Narrate in second person, present tense" />
 

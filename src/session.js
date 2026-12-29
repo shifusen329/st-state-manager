@@ -9,7 +9,7 @@
 // Works on plain chat arrays, so the extension and the replay tool share it.
 
 import { fold } from './ledger.js';
-import { extract } from './extract.js';
+import { extract, extractSeed } from './extract.js';
 
 /** Key under `message.extra` and `chatMetadata`. */
 export const KEY = 'state_ledger';
@@ -45,6 +45,22 @@ export function signature(chat, from, to) {
 }
 
 const stored = message => message?.extra?.[KEY];
+
+/** Short hash of a character card's text, to tell whether the card changed since it was read. */
+export function cardSignature(card) {
+    let hash = 5381;
+    for (const section of card?.sections ?? []) {
+        const text = `${section.title}\u0001${section.text}\u0000`;
+        for (let j = 0; j < text.length; j++) hash = ((hash << 5) + hash + text.charCodeAt(j)) | 0;
+    }
+    return (hash >>> 0).toString(36);
+}
+
+/**
+ * The seed as the batch that comes before every message. What the card established is
+ * the bottom layer: anything read from the story afterwards overrides it.
+ */
+const seedBatches = seed => (Array.isArray(seed?.ops) ? [{ m: -1, by: 'card', ops: seed.ops }] : []);
 
 /**
  * Reads what a chat has stored, and finds the stretches that still have to be read.
@@ -86,11 +102,11 @@ export function plan(chat, upTo) {
  * The ledger of a chat as it stands, from what is stored. Reads no messages.
  * @param {object[]} chat Chat messages
  * @param {number} upTo Index of the last message to consider
- * @param {{ pins?: Record<string, any>, ttl?: number }} [options]
+ * @param {{ pins?: Record<string, any>, ttl?: number, seed?: object }} [options] `seed` is what was read from the character card, if anything
  */
-export function currentLedger(chat, upTo, { pins = {}, ttl = 0 } = {}) {
+export function currentLedger(chat, upTo, { pins = {}, ttl = 0, seed = null } = {}) {
     const { batches, work } = plan(chat, upTo);
-    return { ...fold(batches, { pins, ttl, current: upTo }), pending: work };
+    return { ...fold([...seedBatches(seed), ...batches], { pins, ttl, current: upTo }), pending: work };
 }
 
 /** The messages of a stretch of chat, as extraction wants them. */
@@ -172,7 +188,10 @@ export function clearStored(chat, { keepManual = false } = {}) {
  * @param {number} [options.earlier] How many earlier messages to show for reference
  * @param {number} [options.slowChars] Character budget of the messages shown to the slow pass
  * @param {() => boolean} [options.shouldStop] Checked before each stretch
- * @returns {Promise<{ ledger: object, rejected: object[], notes: object[], calls: number, problems: string[], pending: number }>}
+ * @param {object} [options.seed] What was read from the character card earlier, if anything
+ * @param {import('./extract.js').Card} [options.card] The character card. Given, it is read once, when the chat is read from its first message.
+ * @param {(seed: object) => void} [options.saveSeed] Called with a new seed, to store it with the chat
+ * @returns {Promise<{ ledger: object, rejected: object[], notes: object[], calls: number, problems: string[], pending: number, seed: object|null }>}
  */
 export async function catchUp(chat, upTo, {
     generate,
@@ -185,36 +204,69 @@ export async function catchUp(chat, upTo, {
     earlier = 2,
     slowChars = 12000,
     shouldStop = () => false,
+    seed = null,
+    card = null,
+    saveSeed = () => {},
 } = {}) {
     const problems = [];
     let calls = 0;
     let done = 0;
+    let cardTried = false;
+    const counted = async request => {
+        calls++;
+        return generate(request);
+    };
 
     while (done < maxStretches && !shouldStop()) {
         const { batches, work } = plan(chat, upTo);
         if (!work.length) break;
         const stretch = work[0];
 
-        const before = batches.filter(batch => batch.m < stretch.from);
-        const { ledger } = fold(before, { pins, ttl, current: stretch.to });
-
         const all = linesOf(chat, stretch.from, stretch.to);
         const lines = all.slice(-Math.max(1, maxMessages));
         const readFrom = lines.length ? lines[0].index : stretch.from;
 
+        // The model calls take a while. If the chat is switched or edited meanwhile, the answer
+        // belongs to text that is no longer there and must not be stored.
+        const target = chat[stretch.to];
+        const sigBefore = signature(chat, stretch.from, stretch.to);
+        const changed = () => chat[stretch.to] !== target || signature(chat, stretch.from, stretch.to) !== sigBefore;
+
+        // The character card is read once, when the chat is read from its very first message.
+        // Read part-way through a long chat, it would present the starting situation as current.
+        const fromStart = all.length > 0 && all[0].index === chat.findIndex(isStory) && lines.length === all.length;
+        if (!seed && !cardTried && card?.sections?.length && fromStart) {
+            cardTried = true;
+            try {
+                const result = await extractSeed({ card, generate: counted, maxChars: slowChars });
+                if (changed()) {
+                    problems.push('The chat changed while the character card was being read; the result was discarded.');
+                    break;
+                }
+                if (result.problems.length) {
+                    for (const problem of result.problems) problems.push(`Character card: ${problem}`);
+                } else {
+                    seed = { v: 1, sig: cardSignature(card), ops: result.ops };
+                    saveSeed(seed);
+                }
+            } catch (error) {
+                // The story is still read; the card can be read later from the panel.
+                problems.push(`Reading the character card failed: ${error.message}`);
+            }
+        }
+
+        const before = [...seedBatches(seed), ...batches.filter(batch => batch.m < stretch.from)];
+        const { ledger } = fold(before, { pins, ttl, current: stretch.to });
+
         // The slow pass is due when enough batches have gone by since the last one.
         // The very first stretch always gets one, to seed the cast and the world.
-        const read = before.filter(batch => Array.isArray(batch.ops));
+        // The seed is not a stretch of chat and does not count toward the schedule.
+        const read = before.filter(batch => batch.m >= 0 && Array.isArray(batch.ops));
         const lastSlow = read.findLastIndex(batch => batch.slow);
         // Counting this stretch, how many have gone by since the last slow pass.
         const sinceSlow = read.length - lastSlow;
         const slowDue = slowEvery > 0 && (read.length === 0 || sinceSlow >= slowEvery);
         const slowFrom = lastSlow === -1 ? 0 : read[lastSlow].m + 1;
-
-        // The model call takes a while. If the chat is switched or edited meanwhile, the answer
-        // belongs to text that is no longer there and must not be stored.
-        const target = chat[stretch.to];
-        const sigBefore = signature(chat, stretch.from, stretch.to);
 
         let result;
         try {
@@ -225,10 +277,7 @@ export async function catchUp(chat, upTo, {
                 userName,
                 slow: slowDue,
                 slowMessages: newest(linesOf(chat, Math.min(slowFrom, readFrom), stretch.to), slowChars),
-                generate: async request => {
-                    calls++;
-                    return generate(request);
-                },
+                generate: counted,
             });
         } catch (error) {
             // Nothing is stored, so the stretch is read again on the next turn.
@@ -236,7 +285,7 @@ export async function catchUp(chat, upTo, {
             break;
         }
 
-        if (chat[stretch.to] !== target || signature(chat, stretch.from, stretch.to) !== sigBefore) {
+        if (changed()) {
             problems.push(`Messages ${stretch.from}-${stretch.to} changed while they were being read; the result was discarded.`);
             break;
         }
@@ -246,6 +295,6 @@ export async function catchUp(chat, upTo, {
         done++;
     }
 
-    const state = currentLedger(chat, upTo, { pins, ttl });
-    return { ledger: state.ledger, rejected: state.rejected, notes: state.notes, calls, problems, pending: state.pending.length };
+    const state = currentLedger(chat, upTo, { pins, ttl, seed });
+    return { ledger: state.ledger, rejected: state.rejected, notes: state.notes, calls, problems, pending: state.pending.length, seed };
 }

@@ -937,6 +937,7 @@ export function fold(batches, { pins = {}, ttl = 0, current } = {}) {
 export function describeSource(source) {
     if (!source) return '';
     // One reading covers a reply and the message after it, so the message number is as exact as this gets.
+    if (source.by === 'card') return 'from the character card';
     return source.by === 'manual' ? `set by hand at message ${source.m}` : `read at message ${source.m}`;
 }
 

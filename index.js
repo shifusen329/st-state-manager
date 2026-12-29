@@ -6,9 +6,9 @@
 // no SillyTavern dependencies.
 
 import { applyBatch, isVolatilePath, locate } from './src/ledger.js';
-import { NO_THINKING_BODY } from './src/extract.js';
+import { NO_THINKING_BODY, extractSeed } from './src/extract.js';
 import { renderFar, renderNear } from './src/render.js';
-import { KEY, addManual, catchUp, clearStored, currentLedger, isStory } from './src/session.js';
+import { KEY, addManual, cardSignature, catchUp, clearStored, currentLedger, isStory } from './src/session.js';
 import { createPanel } from './src/panel.js';
 
 const MODULE = KEY;
@@ -32,6 +32,7 @@ const defaultSettings = Object.freeze({
     source: 'main',
     profileId: '',
     noThinking: false,
+    seedFromCard: true,
     responseLength: 1200,
     nearDepth: 1,
     nearBudget: 500,
@@ -69,9 +70,135 @@ function pinsOf(context) {
     return context.chatMetadata?.[MODULE]?.pins ?? {};
 }
 
+/** What was read from the character card for this chat, or null. */
+function seedOf(context) {
+    const seed = context.chatMetadata?.[MODULE]?.seed;
+    return Array.isArray(seed?.ops) ? seed : null;
+}
+
 function readOptions(context) {
     const settings = getSettings();
-    return { pins: pinsOf(context), ttl: settings.ttl };
+    return { pins: pinsOf(context), ttl: settings.ttl, seed: seedOf(context) };
+}
+
+// ---------------------------------------------------------------------------
+// The character card
+// ---------------------------------------------------------------------------
+
+/**
+ * The character card of the open chat as titled sections, or null when there is none.
+ * Uses the description, personality and scenario of each character and the user's persona.
+ * Example dialogue is left out: it shows a style, not events. SillyTavern has already
+ * replaced {{char}} and {{user}} in what it returns.
+ */
+function cardSections() {
+    const context = SillyTavern.getContext();
+    const sections = [];
+    const add = (title, text) => {
+        const body = String(text ?? '').trim();
+        if (body && !sections.some(section => section.text === body)) sections.push({ title, text: body });
+    };
+    const fieldsOf = chid => context.getCharacterCardFields({ chid: Number(chid) });
+    let persona = '';
+
+    if (context.groupId) {
+        const group = context.groups?.find(entry => entry.id === context.groupId);
+        const members = (group?.members ?? [])
+            .map(avatar => context.characters.findIndex(character => character.avatar === avatar))
+            .filter(index => index >= 0);
+        if (!members.length) return null;
+
+        if (group.generation_mode) {
+            // The group joins its members' cards: one call returns all of them together.
+            const fields = fieldsOf(members[0]);
+            const names = members.map(index => context.characters[index].name).join(', ');
+            add(`Characters: ${names}`, fields.description);
+            add('Personalities', fields.personality);
+            add('Scenario', fields.scenario);
+            persona = fields.persona;
+        } else {
+            for (const index of members) {
+                const fields = fieldsOf(index);
+                const name = context.characters[index].name;
+                add(`Character: ${name}`, fields.description);
+                add(`Personality of ${name}`, fields.personality);
+                add('Scenario', fields.scenario);
+                persona ||= fields.persona;
+            }
+        }
+    } else {
+        const chid = context.characterId;
+        const character = chid === undefined || chid === null ? null : context.characters?.[chid];
+        if (!character) return null;
+        const fields = fieldsOf(chid);
+        const name = character.name || context.name2 || 'the character';
+        add(`Character: ${name}`, fields.description);
+        add(`Personality of ${name}`, fields.personality);
+        add('Scenario', fields.scenario);
+        persona = fields.persona;
+    }
+
+    add(`The player's character: ${context.name1 || 'the player'}`, persona);
+    return sections.length ? { sections } : null;
+}
+
+/** The card, after making sure SillyTavern has loaded the characters in full. */
+async function loadCard() {
+    const context = SillyTavern.getContext();
+    try {
+        if (context.groupId) await context.unshallowGroupMembers?.(context.groupId);
+        else if (context.characterId !== undefined && context.characterId !== null) await context.unshallowCharacter?.(context.characterId);
+    } catch (error) {
+        console.debug(LOG, 'Characters could not be loaded in full; using what is there.', error);
+    }
+    try {
+        return cardSections();
+    } catch (error) {
+        // Without the card the story is still read; only the seed is missing.
+        console.warn(LOG, 'The character card could not be read.', error);
+        return null;
+    }
+}
+
+function saveSeed(seed) {
+    const context = SillyTavern.getContext();
+    context.chatMetadata[MODULE] ??= {};
+    context.chatMetadata[MODULE].seed = seed;
+    context.saveMetadataDebounced?.();
+}
+
+/** Whether the card has been read for this chat: 'read', 'changed', 'none', or 'unavailable' when there is no card. */
+function cardStatus() {
+    const context = SillyTavern.getContext();
+    const seed = seedOf(context);
+    let card = null;
+    try {
+        card = cardSections();
+    } catch (error) {
+        console.debug(LOG, 'The character card could not be read.', error);
+    }
+    if (!seed) return card ? 'none' : 'unavailable';
+    return card && cardSignature(card) !== seed.sig ? 'changed' : 'read';
+}
+
+/** Reads the card now and replaces what was read from it before. For the panel's button. */
+async function readCardNow() {
+    if (busy) throw new Error('The chat is already being read.');
+    const context = SillyTavern.getContext();
+    const chatId = context.getCurrentChatId?.();
+    const card = await loadCard();
+    if (!card) throw new Error('This chat has no character card to read.');
+
+    busy = true;
+    try {
+        const result = await extractSeed({ card, generate });
+        if (SillyTavern.getContext().getCurrentChatId?.() !== chatId) return;
+        if (result.problems.length) throw new Error(result.problems[0]);
+        saveSeed({ v: 1, sig: cardSignature(card), ops: result.ops });
+        await context.saveMetadata();
+    } finally {
+        busy = false;
+    }
 }
 
 /** Index of the last message that belongs to the story; -1 when there is none. */
@@ -201,12 +328,16 @@ function clearPrompts() {
 async function readChat(upTo, overrides = {}) {
     const context = SillyTavern.getContext();
     const settings = getSettings();
+    // The card is only needed while nothing has been read from it yet.
+    const card = settings.seedFromCard && !seedOf(context) ? await loadCard() : null;
     const result = await catchUp(context.chat, upTo, {
         generate,
         userName: context.name1 ?? '',
         ...readOptions(context),
         slowEvery: settings.slowEvery,
         maxMessages: settings.maxMessages,
+        card,
+        saveSeed,
         ...overrides,
     });
     lastProblems = result.problems;
@@ -349,6 +480,8 @@ async function rebuild(onProgress = () => {}) {
     let failures = 0;
     try {
         clearStored(chat, { keepManual: true });
+        // The card is read again with the first turn.
+        if (getSettings().seedFromCard && context.chatMetadata[MODULE]) delete context.chatMetadata[MODULE].seed;
         for (const [count, turn] of turns.entries()) {
             if (stopRequested || !sameChat()) break;
             await readChat(turn, { maxMessages: Infinity, maxStretches: 1 });
@@ -359,7 +492,10 @@ async function rebuild(onProgress = () => {}) {
         }
     } finally {
         busy = false;
-        if (sameChat()) await context.saveChat();
+        if (sameChat()) {
+            await context.saveChat();
+            await context.saveMetadata();
+        }
     }
 }
 
@@ -380,7 +516,7 @@ async function readNow() {
 async function clearChat() {
     const context = SillyTavern.getContext();
     const answer = await context.callGenericPopup(
-        'Remove the ledger of this chat? This deletes what was read, your corrections and your pins. The messages themselves are not touched.',
+        'Remove the ledger of this chat? This deletes what was read from the messages and the character card, your corrections and your pins. The messages themselves are not touched.',
         context.POPUP_TYPE.CONFIRM,
     );
     if (answer !== context.POPUP_RESULT.AFFIRMATIVE) return;
@@ -412,6 +548,7 @@ function snapshot() {
         notes: state.notes,
         problems: lastProblems,
         pins: pinsOf(context),
+        card: cardStatus(),
         busy,
     };
 }
@@ -426,6 +563,7 @@ async function openPanel() {
         place: position => applyManual([{ op: 'place', ...position }]),
         unplace: (a, b) => applyManual([{ op: 'unplace', a, b }]),
         readNow,
+        readCard: readCardNow,
         rebuild,
         stop: () => {
             stopRequested = true;
@@ -475,6 +613,7 @@ async function addSettings() {
     checkbox('state_ledger_enabled', 'enabled');
     checkbox('state_ledger_notify', 'notify');
     checkbox('state_ledger_no_thinking', 'noThinking');
+    checkbox('state_ledger_seed', 'seedFromCard');
     number('state_ledger_response_length', 'responseLength');
     number('state_ledger_near_depth', 'nearDepth');
     number('state_ledger_near_budget', 'nearBudget');
@@ -538,16 +677,17 @@ function addCommands() {
             const state = snapshot();
             const part = String(namedArgs.part ?? 'near');
             if (part === 'json') return JSON.stringify(state.ledger);
+            if (part === 'card') return state.card;
             return part === 'far' ? state.far : state.near;
         },
         returns: 'the chosen part of the ledger as text',
         namedArgumentList: [
             SlashCommandNamedArgument.fromProps({
                 name: 'part',
-                description: 'near: the current state. far: the story record. json: the whole ledger.',
+                description: 'near: the current state. far: the story record. json: the whole ledger. card: whether the character card was read (read, changed, none or unavailable).',
                 typeList: [ARGUMENT_TYPE.STRING],
                 defaultValue: 'near',
-                enumList: ['near', 'far', 'json'],
+                enumList: ['near', 'far', 'json', 'card'],
             }),
         ],
         helpString: 'Returns what the State Ledger holds for this chat. Example: <code>/ledger-show part=far | /echo</code>',
@@ -576,6 +716,16 @@ function addCommands() {
             SlashCommandArgument.fromProps({ description: 'The value. Separate list entries with semicolons.', typeList: [ARGUMENT_TYPE.STRING], isRequired: true }),
         ],
         helpString: 'Corrects one value of the State Ledger by hand. Example: <code>/ledger-set path=cast.mara.role smuggler captain</code>',
+    }));
+
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'ledger-card',
+        callback: async () => {
+            await readCardNow();
+            panel?.refresh();
+            return '';
+        },
+        helpString: 'Reads the character card into the State Ledger now, replacing what was read from the card before. One model call.',
     }));
 
     SlashCommandParser.addCommandObject(SlashCommand.fromProps({

@@ -46,13 +46,14 @@ const textToList = value => value.split(/[;\n]/).map(entry => entry.trim()).filt
 
 /**
  * @typedef {object} PanelApi What the panel needs from the extension
- * @property {() => object} read Current state: { ledger, upTo, pending, near, far, rejected, notes, problems, pins, busy }
+ * @property {() => object} read Current state: { ledger, upTo, pending, near, far, rejected, notes, problems, pins, card, busy }
  * @property {(path: string, value: any) => Promise<void>} setValue Corrects one value
  * @property {(path: string) => Promise<void>} removeValue Removes one value
  * @property {(path: string, value: any, pinned: boolean) => Promise<void>} setPin Pins or unpins a value
  * @property {(position: object) => Promise<void>} place Sets the position of a pair
  * @property {(a: string, b: string) => Promise<void>} unplace Forgets the position of a pair
  * @property {() => Promise<void>} readNow Reads the messages that have not been read yet
+ * @property {() => Promise<void>} readCard Reads the character card, replacing what was read from it before
  * @property {(onProgress: (done: number, total: number) => void) => Promise<void>} rebuild Reads the whole chat again
  * @property {() => void} stop Stops a rebuild
  * @property {() => Promise<void>} clear Removes the ledger of this chat
@@ -82,14 +83,19 @@ export function createPanel(api) {
             row.append(button('Stop', () => api.stop(), 'Stop reading after the current turn'));
             return row;
         }
-        row.append(
+        row.append(...[
             button('Refresh', () => refresh()),
             button('Read new messages', () => attempt(() => api.readNow()), 'Read the messages that are not in the ledger yet. Uses the model.'),
+            state.card === 'unavailable' ? null : button(
+                state.card === 'none' ? 'Read character card' : 'Read character card again',
+                () => attempt(() => api.readCard()),
+                'Record what the character card establishes about the characters and the world. One model call. It replaces what was read from the card before, not what was read from the story.',
+            ),
             button('Rebuild from whole chat', () => attempt(() => api.rebuild((done, total) => {
                 status.textContent = `Reading turn ${done} of ${total}...`;
             })), 'Read every turn of this chat again, one model call per turn. Your own corrections are kept.'),
             button('Clear this chat', () => attempt(() => api.clear()), 'Remove the ledger of this chat, including your corrections and pins'),
-        );
+        ].filter(Boolean));
         return row;
     }
 
@@ -221,6 +227,12 @@ export function createPanel(api) {
         } else {
             status.textContent = `Read up to message ${state.upTo}.${state.pending ? ` ${state.pending} stretch(es) not read yet.` : ''}`;
         }
+        const card = {
+            read: ' Character card: read.',
+            changed: ' Character card: changed since it was read.',
+            none: ' Character card: not read.',
+        }[state.card];
+        if (card && !state.busy) status.textContent += card;
 
         // The DOM writes a null child as the text "null", so absent blocks are filtered out.
         element.replaceChildren(...[

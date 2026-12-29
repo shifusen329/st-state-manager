@@ -11,9 +11,9 @@
 
 import { readFile } from 'node:fs/promises';
 import { basename } from 'node:path';
-import { NO_THINKING_BODY } from '../src/extract.js';
+import { NO_THINKING_BODY, extractSeed } from '../src/extract.js';
 import { renderFar, renderNear } from '../src/render.js';
-import { KEY, catchUp, isStory, signature } from '../src/session.js';
+import { KEY, cardSignature, catchUp, isStory, signature } from '../src/session.js';
 
 const HELP = `Usage: node tools/replay.mjs <chat.jsonl> [options]
 
@@ -33,6 +33,8 @@ const HELP = `Usage: node tools/replay.mjs <chat.jsonl> [options]
   --max-tokens <n>     Length limit of one model answer (default 1200)
   --temperature <n>    Sampling temperature (default 0)
   --no-schema          Do not send a JSON schema; rely on the prompt alone
+  --card <file>        Character card as JSON. Read into the ledger before the first turn.
+  --persona <text>     Description of the player's character, read together with the card
   --no-thinking        Send chat_template_kwargs that switch off thinking (enable_thinking: false, reasoning_effort: off)
   --dry                Print the first prompts and stop. Calls no model.
   --quiet              Print only the summary and fixture results
@@ -42,10 +44,10 @@ function parseArgs(argv) {
     const options = {
         endpoint: 'http://localhost:11434/v1', model: '', key: process.env.REPLAY_API_KEY ?? '', from: 0, to: Infinity, show: [],
         every: false, json: false, fixtures: '', slowEvery: 8, ttl: 8, nearBudget: 500, farBudget: 700, maxTokens: 1200,
-        temperature: 0, schema: true, thinking: true, dry: false, quiet: false, file: '',
+        temperature: 0, schema: true, thinking: true, dry: false, quiet: false, file: '', card: '', persona: '',
     };
     const numbers = { '--from': 'from', '--to': 'to', '--slow-every': 'slowEvery', '--ttl': 'ttl', '--near-budget': 'nearBudget', '--far-budget': 'farBudget', '--max-tokens': 'maxTokens', '--temperature': 'temperature' };
-    const strings = { '--endpoint': 'endpoint', '--model': 'model', '--key': 'key', '--fixtures': 'fixtures' };
+    const strings = { '--endpoint': 'endpoint', '--model': 'model', '--key': 'key', '--fixtures': 'fixtures', '--card': 'card', '--persona': 'persona' };
     const flags = { '--every': ['every', true], '--json': ['json', true], '--no-schema': ['schema', false], '--no-thinking': ['thinking', false], '--dry': ['dry', true], '--quiet': ['quiet', true] };
 
     for (let i = 0; i < argv.length; i++) {
@@ -91,7 +93,34 @@ async function loadChat(path) {
         name: row.name, is_user: Boolean(row.is_user), is_system: Boolean(row.is_system), mes: row.mes ?? '',
         extra: row.extra?.type ? { type: row.extra.type } : {},
     }));
-    return { chat, userName: header.user_name ?? '' };
+    return { chat, userName: header.user_name ?? '', characterName: header.character_name ?? '' };
+}
+
+/**
+ * Reads a SillyTavern character card saved as JSON into the sections extraction wants.
+ * Accepts the V2 and V3 layout (fields under `data`) and the older flat one.
+ */
+async function loadCard(path, { persona, userName, characterName }) {
+    let raw;
+    try {
+        raw = JSON.parse(await readFile(path, 'utf8'));
+    } catch (error) {
+        throw new Error(`The card ${path} could not be read as JSON: ${error.message}`);
+    }
+    const data = raw?.data && typeof raw.data === 'object' ? raw.data : raw;
+    const name = String(data?.name || characterName || 'the character');
+    const player = userName || 'the player';
+    // SillyTavern replaces these placeholders before the text reaches a model.
+    const fill = text => String(text ?? '').replace(/\{\{char\}\}/gi, name).replace(/\{\{user\}\}/gi, player).trim();
+
+    const sections = [
+        { title: `Character: ${name}`, text: fill(data?.description) },
+        { title: `Personality of ${name}`, text: fill(data?.personality) },
+        { title: 'Scenario', text: fill(data?.scenario) },
+        { title: `The player's character: ${player}`, text: fill(persona) },
+    ].filter(section => section.text);
+    if (!sections.length) throw new Error(`The card ${path} has no description, personality or scenario.`);
+    return { sections };
 }
 
 function makeGenerate(options, stats) {
@@ -151,7 +180,11 @@ async function main() {
         return 0;
     }
 
-    const { chat, userName } = await loadChat(options.file);
+    const { chat, userName: headerName, characterName } = await loadChat(options.file);
+    // Older chat files carry a placeholder in the header; the name on the player's messages is the real one.
+    const userName = chat.find(message => message.is_user && message.name)?.name || headerName;
+    const card = options.card ? await loadCard(options.card, { persona: options.persona, userName, characterName }) : null;
+    let seed = null;
     if (!chat.length) throw new Error('The chat has no messages.');
 
     let fixtures = [];
@@ -193,6 +226,7 @@ async function main() {
             console.log(`===== ${name}: SYSTEM =====\n${system}\n\n===== ${name}: PROMPT =====\n${prompt}\n`);
             return '{}';
         };
+        if (card) await extractSeed({ card, generate });
         await catchUp(chat, turns[0], { generate, userName, slowEvery: options.slowEvery, ttl: options.ttl, maxMessages: Infinity });
         console.log(`Dry run: ${printed} prompt(s) for the first turn (message ${turns[0]}). No model was called.`);
         return 0;
@@ -200,13 +234,28 @@ async function main() {
 
     log(`Chat: ${basename(options.file)} (${chat.length} messages). Reading ${turns.length} turn(s), messages ${from}-${turns.at(-1)}, with ${options.model}.`);
 
+    // The card is read first, whatever message the replay starts from: it was asked for.
+    if (card) {
+        try {
+            const result = await extractSeed({ card, generate });
+            if (result.problems.length) {
+                log(`Character card: ${result.problems.join(' ')}`);
+            } else {
+                seed = { v: 1, sig: cardSignature(card), ops: result.ops };
+                log(`Character card: ${result.ops.length} operation(s).`);
+            }
+        } catch (error) {
+            log(`Character card: FAILED. ${error.message}`);
+        }
+    }
+
     const totals = { rejected: 0, problems: 0, notes: 0, ops: 0, failedTurns: 0 };
     let passed = 0;
     let failed = 0;
 
     for (const turn of turns) {
         const result = await catchUp(chat, turn, {
-            generate, userName, slowEvery: options.slowEvery, ttl: options.ttl, maxMessages: Infinity, maxStretches: 1,
+            generate, userName, slowEvery: options.slowEvery, ttl: options.ttl, maxMessages: Infinity, maxStretches: 1, seed,
         });
         const stored = chat[turn].extra[KEY];
         if (!stored?.ops) {

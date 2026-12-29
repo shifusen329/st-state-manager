@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { KEY, addManual, catchUp, clearStored, currentLedger, isStory, linesOf, plan, signature } from '../src/session.js';
+import { KEY, addManual, cardSignature, catchUp, clearStored, currentLedger, isStory, linesOf, plan, signature } from '../src/session.js';
 
 const user = mes => ({ name: 'Mara', is_user: true, is_system: false, mes, extra: {} });
 const story = mes => ({ name: 'Narrator', is_user: false, is_system: false, mes, extra: {} });
@@ -269,4 +269,179 @@ test('linesOf skips notices and empty messages; clearStored removes everything',
     assert.equal(clearStored(chat), 1);
     assert.equal(clearStored(chat), 0);
     assert.deepEqual(plan(chat, 3).batches, []);
+});
+
+// ---------------------------------------------------------------------------
+// The character card
+// ---------------------------------------------------------------------------
+
+const CARD = {
+    sections: [
+        { title: 'Character: Ren', text: 'Ren is a harbour guard with a broken nose.' },
+        { title: "The player's character: Mara", text: 'Mara is a smuggler with red hair.' },
+    ],
+};
+
+const CARD_FORM = {
+    characters: [
+        { id: 'mara', name: 'Mara', role: 'smuggler', look_add: ['red hair'] },
+        { id: 'ren', name: 'Ren', role: 'harbour guard', look_add: ['broken nose'] },
+    ],
+    facts_add: ['The tide turns at midnight'],
+};
+
+/** Like `scripted`, and also answers the character card and can answer the slow pass. */
+function withCard(script, { cardForm = CARD_FORM, slow = {}, failCard = false } = {}) {
+    const calls = [];
+    const saved = [];
+    const generate = async request => {
+        if (request.name === 'card_record') {
+            calls.push({ name: request.name, shown: [] });
+            if (failCard === 'throw') throw new Error('connection refused');
+            return failCard ? 'no idea' : JSON.stringify(cardForm);
+        }
+        const shown = [...request.prompt.split('NEWEST MESSAGES')[1].matchAll(/\[#(\d+) /g)].map(match => Number(match[1]));
+        calls.push({ name: request.name, shown, prompt: request.prompt });
+        if (request.name === 'record_update') return JSON.stringify(slow[shown.at(-1)] ?? {});
+        return JSON.stringify(script[shown.at(-1)] ?? {});
+    };
+    return { generate, calls, saved, saveSeed: seed => saved.push(seed) };
+}
+
+const IN_CELLAR = { scene: { place: 'Cellar' }, arrived: ['mara', 'ren'] };
+
+test('a card signature changes with the card', () => {
+    const before = cardSignature(CARD);
+    assert.equal(cardSignature(structuredClone(CARD)), before);
+    const edited = structuredClone(CARD);
+    edited.sections[0].text += ' He limps.';
+    assert.notEqual(cardSignature(edited), before);
+    const retitled = structuredClone(CARD);
+    retitled.sections[0].title = 'Character: Renn';
+    assert.notEqual(cardSignature(retitled), before);
+});
+
+test('a new chat reads the card first, then the opening messages, then the story record', async () => {
+    const chat = chatOf();
+    const model = withCard({ 1: IN_CELLAR });
+    const result = await catchUp(chat, 1, { generate: model.generate, card: CARD, saveSeed: model.saveSeed });
+
+    assert.deepEqual(model.calls.map(call => call.name), ['card_record', 'state_update', 'record_update']);
+    assert.equal(result.calls, 3);
+    assert.match(model.calls[1].prompt, /"id": "mara"/, 'the fast pass already knows the characters from the card');
+    assert.match(model.calls[1].prompt, /"id": "ren"/);
+
+    assert.equal(model.saved.length, 1);
+    assert.deepEqual(Object.keys(model.saved[0]), ['v', 'sig', 'ops']);
+    assert.equal(model.saved[0].sig, cardSignature(CARD));
+    assert.equal(result.seed, model.saved[0]);
+
+    assert.deepEqual(result.ledger.scene.present, ['mara', 'ren'], 'ids from the card were usable at once');
+    assert.equal(result.ledger.cast.ren.role, 'harbour guard');
+    assert.deepEqual(result.ledger.facts, ['The tide turns at midnight']);
+    assert.deepEqual(result.rejected, []);
+});
+
+test('the story overrides the card, and what it leaves alone stays', async () => {
+    const chat = chatOf();
+    const model = withCard({ 1: IN_CELLAR }, { slow: { 1: { characters: [{ id: 'ren', role: 'deserter' }] } } });
+    const result = await catchUp(chat, 1, { generate: model.generate, card: CARD, saveSeed: model.saveSeed });
+    assert.equal(result.ledger.cast.ren.role, 'deserter', 'the opening message wins');
+    assert.deepEqual(result.ledger.cast.ren.look, ['broken nose'], 'the card still holds where nothing contradicts it');
+    assert.equal(result.ledger.src['cast.ren.look'].by, 'card');
+    assert.equal(result.ledger.src['cast.ren.role'].m, 1);
+
+    const stored = currentLedger(chat, 1, { seed: model.saved[0] });
+    assert.equal(stored.ledger.cast.ren.role, 'deserter');
+    assert.equal(currentLedger(chat, 1).ledger.cast.mara, undefined, 'without the seed the card is not there');
+});
+
+test('later turns do not read the card again', async () => {
+    const chat = chatOf();
+    const model = withCard({ 1: IN_CELLAR, 3: {} });
+    const first = await catchUp(chat, 1, { generate: model.generate, card: CARD, saveSeed: model.saveSeed });
+    model.calls.length = 0;
+    const second = await catchUp(chat, 3, { generate: model.generate, card: CARD, saveSeed: model.saveSeed, seed: first.seed });
+    assert.deepEqual(model.calls.map(call => call.name), ['state_update']);
+    assert.equal(model.saved.length, 1);
+    assert.equal(second.ledger.cast.mara.role, 'smuggler');
+});
+
+test('the card is not read when a long chat is joined part-way', async () => {
+    const chat = [];
+    for (let i = 0; i < 40; i++) chat.push(i % 2 ? user(`user ${i}`) : story(`story ${i}`));
+    const model = withCard({});
+    const result = await catchUp(chat, 39, { generate: model.generate, card: CARD, saveSeed: model.saveSeed, maxMessages: 4 });
+    assert.ok(!model.calls.some(call => call.name === 'card_record'));
+    assert.equal(model.saved.length, 0);
+    assert.equal(result.seed, null);
+
+    // Read whole, as a rebuild does, the same chat starts with the card.
+    const whole = withCard({});
+    for (const message of chat) message.extra = {};
+    await catchUp(chat, 1, { generate: whole.generate, card: CARD, saveSeed: whole.saveSeed, maxMessages: Infinity });
+    assert.equal(whole.calls[0].name, 'card_record');
+});
+
+test('a card that cannot be read stores nothing and does not stop the turn', async () => {
+    for (const failCard of ['throw', true]) {
+        const chat = chatOf();
+        const model = withCard({ 1: SETUP }, { failCard });
+        const result = await catchUp(chat, 1, { generate: model.generate, card: CARD, saveSeed: model.saveSeed });
+        assert.equal(model.saved.length, 0);
+        assert.equal(result.seed, null);
+        assert.match(result.problems[0], failCard === 'throw' ? /Reading the character card failed: connection refused/ : /Character card: /);
+        assert.ok(chat[1].extra[KEY].sig, 'the messages were still read');
+        assert.deepEqual(result.ledger.scene.present, ['mara', 'ren']);
+
+        // It is not tried again by itself on the next turn; the panel offers it.
+        model.calls.length = 0;
+        chat.push(story('Ren nods.'), user('I wait.'));
+        await catchUp(chat, 3, { generate: model.generate, card: CARD, saveSeed: model.saveSeed });
+        assert.ok(!model.calls.some(call => call.name === 'card_record'));
+    }
+});
+
+test('a different greeting after reading re-reads the stretch and keeps the seed', async () => {
+    const chat = chatOf();
+    const model = withCard({ 1: IN_CELLAR });
+    const first = await catchUp(chat, 1, { generate: model.generate, card: CARD, saveSeed: model.saveSeed });
+    model.calls.length = 0;
+
+    chat[0].mes = 'Ren is asleep in the guardhouse when the alarm bell rings.';
+    assert.deepEqual(plan(chat, 1).work, [{ from: 0, to: 1 }]);
+    const again = await catchUp(chat, 1, { generate: model.generate, card: CARD, saveSeed: model.saveSeed, seed: first.seed });
+    assert.ok(!model.calls.some(call => call.name === 'card_record'), 'the card is not read again');
+    assert.equal(model.calls[0].name, 'state_update');
+    assert.equal(model.saved.length, 1);
+    assert.equal(again.ledger.cast.ren.role, 'harbour guard');
+});
+
+test('the seed does not shift the schedule of the story record', async () => {
+    const chat = [];
+    for (let i = 0; i < 10; i++) chat.push(i % 2 ? user(`user ${i}`) : story(`story ${i}`));
+    const model = withCard({ 1: IN_CELLAR });
+    let seed = null;
+    for (let upTo = 1; upTo < 10; upTo += 2) {
+        ({ seed } = await catchUp(chat, upTo, { generate: model.generate, card: CARD, saveSeed: model.saveSeed, seed, slowEvery: 2 }));
+    }
+    const slowAt = model.calls.filter(call => call.name === 'record_update').map(call => call.shown.at(-1));
+    assert.deepEqual(slowAt, [1, 5, 9]);
+    assert.equal(model.calls.filter(call => call.name === 'card_record').length, 1);
+});
+
+test('a chat that changes while the card is read gets nothing stored', async () => {
+    const chat = chatOf();
+    const saved = [];
+    const switching = async request => {
+        if (request.name === 'card_record') {
+            chat.length = 0;
+            chat.push(story('A different chat entirely.'), user('Hello there.'));
+        }
+        return JSON.stringify(CARD_FORM);
+    };
+    const result = await catchUp(chat, 1, { generate: switching, card: CARD, saveSeed: seed => saved.push(seed) });
+    assert.equal(saved.length, 0, 'the seed of one chat is not written into another');
+    assert.equal(chat[1].extra[KEY], undefined);
+    assert.match(result.problems[0], /changed while the character card was being read/);
 });
